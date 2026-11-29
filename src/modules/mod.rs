@@ -1,0 +1,12 @@
+pub mod compliance;
+pub mod crm;
+pub mod finance;
+pub mod hr;
+pub mod iam;
+pub mod inventory;
+pub mod master;
+pub mod procurement;
+pub mod quality;
+pub mod reporting;
+pub mod sales;
+pub mod system;
