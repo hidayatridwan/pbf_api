@@ -1,7 +1,8 @@
 use std::error::Error;
 
 use pbf_api::build_app_router;
-use pbf_api::config::AppConfig;
+use pbf_api::config::{AppConfig, AuthConfig};
+use pbf_api::modules::iam::infrastructure::seed_super_admin;
 use pbf_api::state::{AppState, connect_pg_pool};
 use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
@@ -28,7 +29,25 @@ async fn main() -> Result<(), Box<dyn Error>> {
     );
 
     let db_pool = connect_pg_pool(&config).await?;
-    let state = AppState::new(config, db_pool);
+
+    // Apply pending migrations, then seed the initial super admin from the
+    // environment when configured (Q10). Neither step logs any secret.
+    sqlx::migrate!("./migrations").run(&db_pool).await?;
+    let auth_config = AuthConfig::from_env(config.env)?;
+    match seed_super_admin(
+        &db_pool,
+        auth_config.seed_admin_username.as_deref(),
+        auth_config.seed_admin_email.as_deref(),
+        auth_config.seed_admin_password.as_deref(),
+    )
+    .await
+    {
+        Ok(true) => tracing::info!("Seeded the initial super admin account"),
+        Ok(false) => {}
+        Err(error) => tracing::warn!(error = ?error, "Super admin seeding skipped"),
+    }
+
+    let state = AppState::with_auth_config(config, db_pool, auth_config);
     let app = build_app_router(state);
 
     let listener = TcpListener::bind(addr).await?;

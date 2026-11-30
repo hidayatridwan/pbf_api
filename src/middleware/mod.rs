@@ -1,16 +1,22 @@
-//! HTTP middleware layer (Section 6.4 F): request ID propagation, structured
-//! logging context, and the fallback error handler.
+//! HTTP middleware layer (Sections 6.4 D/F, 9.1): request ID propagation,
+//! structured logging context, authentication context, RBAC and branch /
+//! warehouse scope checks, and the fallback error handler.
 //!
-//! Authentication, RBAC, scope, and audit middleware arrive in S0.3 and will
-//! be layered here without changing handler signatures.
+//! Authentication is an extractor (`AuthContext`), not a global layer, so
+//! public routes (`/health`, login, refresh) stay reachable while every
+//! protected handler declares the authenticated context it needs.
 
-use axum::extract::Request;
+use axum::extract::{FromRequestParts, Request};
+use axum::http::request::Parts;
 use axum::http::{HeaderName, HeaderValue};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
+use jsonwebtoken::{DecodingKey, Validation, decode};
 use uuid::Uuid;
 
 use crate::error::AppError;
+use crate::modules::iam::domain::{AccessTokenClaims, permission_granted};
+use crate::state::AppState;
 
 pub const REQUEST_ID_HEADER: &str = "x-request-id";
 
@@ -59,4 +65,173 @@ pub async fn request_id_middleware(mut request: Request, next: Next) -> Response
 /// with `404 NOT_FOUND` instead of Axum's plain-text default.
 pub async fn not_found_fallback() -> Response {
     AppError::not_found("Rute tidak ditemukan.").into_response()
+}
+
+/// Authenticated caller context extracted from a Bearer access token.
+///
+/// Rejection is `401 UNAUTHORIZED` when the token is missing, malformed,
+/// expired, or not an access token (Sections 9.1, 10).
+#[derive(Debug, Clone, PartialEq)]
+pub struct AuthContext {
+    pub user_id: Uuid,
+    pub username: String,
+    pub roles: Vec<String>,
+    pub permissions: Vec<String>,
+    pub branch_scopes: Vec<Uuid>,
+    pub warehouse_scopes: Vec<Uuid>,
+    /// True only when this session completed MFA verification.
+    pub mfa_verified: bool,
+}
+
+impl AuthContext {
+    pub fn has_role(&self, role_code: &str) -> bool {
+        self.roles.iter().any(|role| role == role_code)
+    }
+
+    pub fn is_super_admin(&self) -> bool {
+        self.has_role("super_admin")
+    }
+
+    /// Permission check with super-admin bypass and wildcard support.
+    pub fn has_permission(&self, permission_code: &str) -> bool {
+        self.is_super_admin() || permission_granted(&self.permissions, permission_code)
+    }
+
+    pub fn require_permission(&self, permission_code: &str) -> Result<(), AppError> {
+        if self.has_permission(permission_code) {
+            Ok(())
+        } else {
+            Err(AppError::Forbidden(
+                "Anda tidak memiliki izin untuk melakukan tindakan ini.".to_string(),
+            ))
+        }
+    }
+
+    /// Branch scope check: super admins are unscoped; everyone else must
+    /// hold an explicit branch scope (Section 7.1, scenario 18).
+    pub fn has_branch_scope(&self, branch_id: Uuid) -> bool {
+        self.is_super_admin() || self.branch_scopes.contains(&branch_id)
+    }
+
+    pub fn require_branch_scope(&self, branch_id: Uuid) -> Result<(), AppError> {
+        if self.has_branch_scope(branch_id) {
+            Ok(())
+        } else {
+            Err(AppError::Forbidden(
+                "Data cabang ini berada di luar cakupan akses Anda.".to_string(),
+            ))
+        }
+    }
+
+    pub fn has_warehouse_scope(&self, warehouse_id: Uuid) -> bool {
+        self.is_super_admin() || self.warehouse_scopes.contains(&warehouse_id)
+    }
+
+    pub fn require_warehouse_scope(&self, warehouse_id: Uuid) -> Result<(), AppError> {
+        if self.has_warehouse_scope(warehouse_id) {
+            Ok(())
+        } else {
+            Err(AppError::Forbidden(
+                "Data gudang ini berada di luar cakupan akses Anda.".to_string(),
+            ))
+        }
+    }
+}
+
+impl FromRequestParts<AppState> for AuthContext {
+    type Rejection = AppError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let token = parts
+            .headers
+            .get(axum::http::header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| {
+                value
+                    .strip_prefix("Bearer ")
+                    .or_else(|| value.strip_prefix("bearer "))
+            })
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| {
+                AppError::Unauthorized("Token autentikasi tidak ditemukan.".to_string())
+            })?;
+
+        let claims = decode::<AccessTokenClaims>(
+            token,
+            &DecodingKey::from_secret(state.auth_config.jwt_secret.as_bytes()),
+            &Validation::default(),
+        )
+        .map_err(|_| {
+            AppError::Unauthorized("Token autentikasi tidak valid atau kedaluwarsa.".to_string())
+        })?
+        .claims;
+
+        if claims.token_type != "access" {
+            return Err(AppError::Unauthorized(
+                "Token autentikasi tidak valid atau kedaluwarsa.".to_string(),
+            ));
+        }
+        let user_id = claims
+            .sub
+            .parse::<Uuid>()
+            .map_err(|_| AppError::Unauthorized("Token autentikasi tidak valid.".to_string()))?;
+
+        Ok(Self {
+            user_id,
+            username: claims.username,
+            roles: claims.roles,
+            permissions: claims.permissions,
+            branch_scopes: claims.branch_scopes,
+            warehouse_scopes: claims.warehouse_scopes,
+            mfa_verified: claims.mfa_verified,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn context(roles: Vec<String>, permissions: Vec<String>, branches: Vec<Uuid>) -> AuthContext {
+        AuthContext {
+            user_id: Uuid::new_v4(),
+            username: "tester".to_string(),
+            roles,
+            permissions,
+            branch_scopes: branches,
+            warehouse_scopes: Vec::new(),
+            mfa_verified: false,
+        }
+    }
+
+    #[test]
+    fn test_super_admin_bypasses_permission_and_scope_checks() {
+        let auth = context(vec!["super_admin".to_string()], Vec::new(), Vec::new());
+        assert!(auth.has_permission("users.delete"));
+        assert!(auth.has_branch_scope(Uuid::new_v4()));
+    }
+
+    #[test]
+    fn test_scope_check_rejects_branch_outside_scope() {
+        let allowed = Uuid::new_v4();
+        let auth = context(
+            vec!["admin_cabang".to_string()],
+            vec!["users.read".to_string()],
+            vec![allowed],
+        );
+        assert!(auth.require_branch_scope(allowed).is_ok());
+        assert_eq!(
+            auth.require_branch_scope(Uuid::new_v4())
+                .expect_err("other branch must be rejected")
+                .status_and_code()
+                .1,
+            "FORBIDDEN"
+        );
+        assert!(auth.require_permission("users.read").is_ok());
+        assert!(auth.require_permission("users.delete").is_err());
+    }
 }

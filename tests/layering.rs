@@ -16,6 +16,8 @@ fn test_domain_and_application_layers_do_not_depend_on_axum_or_sqlx() {
     for relative in [
         "src/modules/system/domain.rs",
         "src/modules/system/application.rs",
+        "src/modules/iam/domain.rs",
+        "src/modules/iam/application.rs",
     ] {
         let source = read_module_file(relative).to_lowercase();
         for forbidden in ["use axum", "use sqlx", "axum::", "sqlx::", "pgpool"] {
@@ -29,12 +31,17 @@ fn test_domain_and_application_layers_do_not_depend_on_axum_or_sqlx() {
 
 #[test]
 fn test_handler_layer_contains_no_sql() {
-    let source = read_module_file("src/modules/system/handler.rs").to_lowercase();
-    for forbidden in ["sqlx::query", "select ", "insert into", "update "] {
-        assert!(
-            !source.contains(forbidden),
-            "handler layer must not contain SQL ('{forbidden}')"
-        );
+    for relative in [
+        "src/modules/system/handler.rs",
+        "src/modules/iam/handler.rs",
+    ] {
+        let source = read_module_file(relative).to_lowercase();
+        for forbidden in ["sqlx::query", "select ", "insert into", "update "] {
+            assert!(
+                !source.contains(forbidden),
+                "{relative} must not contain SQL ('{forbidden}')"
+            );
+        }
     }
 }
 

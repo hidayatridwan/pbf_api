@@ -14,6 +14,7 @@ use utoipa::OpenApi;
 use utoipa_swagger_ui::SwaggerUi;
 
 use crate::middleware::{not_found_fallback, request_id_middleware};
+use crate::modules::iam;
 use crate::modules::system::{api_v1_health_check_handler, health_check_handler};
 use crate::openapi::ApiDoc;
 use crate::state::AppState;
@@ -27,7 +28,9 @@ use crate::state::AppState;
 pub fn build_app_router(state: AppState) -> Router {
     let openapi_enabled = state.config.openapi_enabled;
 
-    let api_v1_router = Router::new().route("/health", get(api_v1_health_check_handler));
+    let api_v1_router = Router::new()
+        .route("/health", get(api_v1_health_check_handler))
+        .merge(iam::routes());
 
     let mut app = Router::new()
         .route("/health", get(health_check_handler))

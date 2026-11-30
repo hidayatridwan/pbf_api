@@ -65,6 +65,9 @@ pub enum AppError {
     #[error("conflict: {0}")]
     Conflict(String),
 
+    #[error("rate limited: retry after {retry_after_seconds}s")]
+    RateLimited { retry_after_seconds: u64 },
+
     #[error("service unavailable: {0}")]
     ServiceUnavailable(String),
 
@@ -102,6 +105,7 @@ impl AppError {
             Self::Forbidden(_) => (StatusCode::FORBIDDEN, "FORBIDDEN"),
             Self::NotFound(_) => (StatusCode::NOT_FOUND, "NOT_FOUND"),
             Self::Conflict(_) => (StatusCode::CONFLICT, "CONFLICT"),
+            Self::RateLimited { .. } => (StatusCode::TOO_MANY_REQUESTS, "RATE_LIMITED"),
             Self::ServiceUnavailable(_) => (StatusCode::SERVICE_UNAVAILABLE, "SERVICE_UNAVAILABLE"),
             Self::Database(_) | Self::Internal(_) => {
                 (StatusCode::INTERNAL_SERVER_ERROR, "INTERNAL_ERROR")
@@ -121,6 +125,10 @@ impl IntoResponse for AppError {
             | Self::NotFound(msg)
             | Self::Conflict(msg)
             | Self::ServiceUnavailable(msg) => (msg.clone(), Vec::new()),
+            Self::RateLimited { .. } => (
+                "Terlalu banyak percobaan autentikasi. Silakan coba lagi nanti.".to_string(),
+                Vec::new(),
+            ),
             Self::Database(err) => {
                 tracing::error!(error = %err, code, "Database operation failed");
                 (
@@ -145,7 +153,18 @@ impl IntoResponse for AppError {
             },
         };
 
-        (status, Json(payload)).into_response()
+        let mut response = (status, Json(payload)).into_response();
+        if let Self::RateLimited {
+            retry_after_seconds,
+        } = &self
+        {
+            response.headers_mut().insert(
+                axum::http::header::RETRY_AFTER,
+                axum::http::HeaderValue::from_str(&retry_after_seconds.to_string())
+                    .unwrap_or_else(|_| axum::http::HeaderValue::from_static("60")),
+            );
+        }
+        response
     }
 }
 

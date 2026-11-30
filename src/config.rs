@@ -124,6 +124,105 @@ impl AppConfig {
     }
 }
 
+/// Authentication and seed settings for S0.3 (Sections 7.1, 10, Q10).
+///
+/// Kept separate from `AppConfig` so existing router/test construction of
+/// `AppConfig` is unchanged; `AppState` resolves this from the environment.
+#[derive(Debug, Clone)]
+pub struct AuthConfig {
+    pub jwt_secret: String,
+    pub jwt_access_expiry_seconds: i64,
+    pub jwt_refresh_expiry_days: i64,
+    pub seed_admin_username: Option<String>,
+    pub seed_admin_email: Option<String>,
+    pub seed_admin_password: Option<String>,
+    pub auth_rate_limit_max_attempts: u32,
+    pub auth_rate_limit_window_seconds: u64,
+}
+
+impl AuthConfig {
+    /// Fallback secret used only outside production so local development and
+    /// tests run without extra setup. Production must set `JWT_SECRET`.
+    pub const DEV_FALLBACK_SECRET: &'static str = "dev-only-jwt-secret-change-me-at-least-32-bytes";
+
+    /// Loads auth settings from the environment for the given app environment.
+    pub fn from_env(app_env: AppEnvironment) -> Result<Self, ConfigError> {
+        let jwt_secret = env::var("JWT_SECRET")
+            .map(|value| value.trim().to_string())
+            .ok()
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| Self::DEV_FALLBACK_SECRET.to_string());
+        if app_env.is_production()
+            && (jwt_secret == Self::DEV_FALLBACK_SECRET || jwt_secret.len() < 32)
+        {
+            return Err(ConfigError::InvalidVar {
+                key: "JWT_SECRET",
+                reason: "production requires a JWT_SECRET of at least 32 bytes".to_string(),
+            });
+        }
+        if jwt_secret.len() < 32 {
+            return Err(ConfigError::InvalidVar {
+                key: "JWT_SECRET",
+                reason: "must be at least 32 bytes".to_string(),
+            });
+        }
+        let access_raw = env::var("JWT_ACCESS_EXPIRY_SECONDS")
+            .ok()
+            .and_then(|value| value.trim().parse::<i64>().ok())
+            .unwrap_or(900);
+        let refresh_raw = env::var("JWT_REFRESH_EXPIRY_DAYS")
+            .ok()
+            .and_then(|value| value.trim().parse::<i64>().ok())
+            .unwrap_or(7);
+        if access_raw <= 0 || refresh_raw <= 0 {
+            return Err(ConfigError::InvalidVar {
+                key: "JWT_ACCESS_EXPIRY_SECONDS",
+                reason: "token expiry values must be positive".to_string(),
+            });
+        }
+        let optional = |key: &str| {
+            env::var(key)
+                .map(|value| value.trim().to_string())
+                .ok()
+                .filter(|value| !value.is_empty())
+        };
+        let rate_limit_max = env::var("AUTH_RATE_LIMIT_MAX_ATTEMPTS")
+            .ok()
+            .and_then(|value| value.trim().parse::<u32>().ok())
+            .unwrap_or(20)
+            .max(1);
+        let rate_limit_window = env::var("AUTH_RATE_LIMIT_WINDOW_SECONDS")
+            .ok()
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .unwrap_or(60)
+            .max(1);
+        Ok(Self {
+            jwt_secret,
+            jwt_access_expiry_seconds: access_raw,
+            jwt_refresh_expiry_days: refresh_raw,
+            seed_admin_username: optional("SEED_ADMIN_USERNAME"),
+            seed_admin_email: optional("SEED_ADMIN_EMAIL"),
+            seed_admin_password: optional("SEED_ADMIN_PASSWORD"),
+            auth_rate_limit_max_attempts: rate_limit_max,
+            auth_rate_limit_window_seconds: rate_limit_window,
+        })
+    }
+
+    /// Deterministic settings for router/unit tests without a database.
+    pub fn for_test() -> Self {
+        Self {
+            jwt_secret: "test-only-jwt-secret-at-least-32-bytes-long".to_string(),
+            jwt_access_expiry_seconds: 900,
+            jwt_refresh_expiry_days: 7,
+            seed_admin_username: None,
+            seed_admin_email: None,
+            seed_admin_password: None,
+            auth_rate_limit_max_attempts: 1_000,
+            auth_rate_limit_window_seconds: 60,
+        }
+    }
+}
+
 fn parse_optional_bool(key: &'static str, default: bool) -> Result<bool, ConfigError> {
     match env::var(key) {
         Ok(val) => match val.trim().to_ascii_lowercase().as_str() {
