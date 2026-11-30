@@ -10,7 +10,7 @@ use axum::Json;
 use axum::Router;
 use axum::body::Bytes;
 use axum::extract::{Extension, Path, Query, State};
-use axum::http::{HeaderMap, StatusCode};
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use serde::{Deserialize, Serialize};
@@ -23,8 +23,7 @@ use super::application::{
     UpsertApprovalMatrixInput, UpsertRoleInput,
 };
 use super::domain::{
-    ApprovalMatrixRecord, PermissionRecord, RoleRecord, UserAggregate, is_high_risk_role,
-    sha256_hex,
+    ApprovalMatrixRecord, PermissionRecord, RoleRecord, UserAggregate, sha256_hex,
 };
 use crate::error::{AppError, ErrorDetail, ErrorEnvelope};
 use crate::middleware::{AuthContext, RequestId};
@@ -49,6 +48,12 @@ pub struct MfaVerifyRequest {
 
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct MfaEnableRequest {
+    pub code: String,
+}
+
+#[derive(Debug, Deserialize, ToSchema)]
+pub struct MfaDisableRequest {
+    pub password: String,
     pub code: String,
 }
 
@@ -280,6 +285,7 @@ pub struct AuditLogResponse {
     pub action: String,
     pub entity_type: Option<String>,
     pub entity_id: Option<String>,
+    pub branch_id: Option<Uuid>,
     pub before_value: Option<Value>,
     pub after_value: Option<Value>,
     pub reason: Option<String>,
@@ -360,25 +366,6 @@ async fn actor(state: &AppState, auth: &AuthContext) -> Result<UserAggregate, Ap
         .map_err(map_iam_error)
 }
 
-/// Enforces branch scope for a target user: a non-super-admin may only see
-/// users in their own branches, or themselves.
-fn require_user_scope(auth: &AuthContext, target: &UserAggregate) -> Result<(), AppError> {
-    if auth.is_super_admin() || auth.user_id == target.id {
-        return Ok(());
-    }
-    let shares_branch = target
-        .branch_scopes
-        .iter()
-        .any(|branch| auth.branch_scopes.contains(branch));
-    if shares_branch {
-        Ok(())
-    } else {
-        Err(AppError::Forbidden(
-            "Data pengguna ini berada di luar cakupan akses Anda.".to_string(),
-        ))
-    }
-}
-
 enum IdempotencyStart {
     Proceed(Option<Uuid>),
     Replay(StatusCode, Value),
@@ -399,9 +386,11 @@ async fn begin_idempotency(
     else {
         return Ok(IdempotencyStart::Proceed(None));
     };
-    let payload_text = String::from_utf8_lossy(raw_body).to_string();
+    let payload_hash = service(state)?
+        .idempotency_payload_hash(raw_body)
+        .map_err(map_iam_error)?;
     match service(state)?
-        .begin_idempotency(auth.user_id, operation, key, &sha256_hex(&payload_text))
+        .begin_idempotency(auth.user_id, operation, key, &payload_hash)
         .await
         .map_err(map_iam_error)?
     {
@@ -438,47 +427,6 @@ async fn fail_idempotency(state: &AppState, record_id: Option<Uuid>) {
     if let (Some(id), Ok(svc)) = (record_id, service(state)) {
         let _ = svc.abort_idempotency(id).await;
     }
-}
-
-/// Non-super-admins may not grant or revoke high-risk roles (super admin,
-/// APJ, finance), even inside their own branch, to prevent privilege
-/// escalation (Sections 6.4 D, 7.1).
-async fn authorize_role_assignment(
-    state: &AppState,
-    auth: &AuthContext,
-    target: Option<&UserAggregate>,
-    role_ids: &[Uuid],
-) -> Result<(), AppError> {
-    if auth.is_super_admin() {
-        return Ok(());
-    }
-    if target.is_some_and(|user| user.roles.iter().any(|role| is_high_risk_role(role))) {
-        return Err(AppError::Forbidden(
-            "Peran pengguna ini hanya dapat diubah oleh Super Admin.".to_string(),
-        ));
-    }
-    let repository = service(state)?;
-    for role_id in role_ids {
-        let role = repository
-            .find_role_by_id(*role_id)
-            .await
-            .map_err(map_iam_error)?
-            .ok_or_else(|| {
-                AppError::validation(
-                    "Data yang dikirim tidak valid.",
-                    vec![ErrorDetail::new(
-                        Some("role_ids".to_string()),
-                        "role not found".to_string(),
-                    )],
-                )
-            })?;
-        if is_high_risk_role(&role.code) {
-            return Err(AppError::Forbidden(
-                "Hanya Super Admin yang dapat memberikan peran berisiko tinggi.".to_string(),
-            ));
-        }
-    }
-    Ok(())
 }
 
 fn parse_body<T: serde::de::DeserializeOwned>(raw: &[u8]) -> Result<T, AppError> {
@@ -519,6 +467,7 @@ pub async fn login_handler(
     {
         LoginOutcome::Authenticated(pair) => Ok((
             StatusCode::OK,
+            [(header::CACHE_CONTROL, "no-store")],
             Json(ApiResponse::new(AuthTokenResponse {
                 access_token: pair.access_token,
                 refresh_token: pair.refresh_token,
@@ -531,6 +480,7 @@ pub async fn login_handler(
             .into_response()),
         LoginOutcome::MfaRequired { mfa_token, user } => Ok((
             StatusCode::OK,
+            [(header::CACHE_CONTROL, "no-store")],
             Json(ApiResponse::new(MfaRequiredResponse {
                 mfa_required: true,
                 mfa_token,
@@ -551,7 +501,7 @@ pub async fn mfa_verify_handler(
     State(state): State<AppState>,
     Extension(request_id_ext): Extension<RequestId>,
     Json(payload): Json<MfaVerifyRequest>,
-) -> Result<Json<ApiResponse<AuthTokenResponse>>, AppError> {
+) -> Result<Response, AppError> {
     let svc = service(&state)?;
     svc.check_auth_rate_limit("mfa_verify", &sha256_hex(&payload.mfa_token))
         .map_err(map_iam_error)?;
@@ -559,14 +509,18 @@ pub async fn mfa_verify_handler(
         .verify_mfa(&payload.mfa_token, &payload.code, Some(&request_id_ext.0))
         .await
         .map_err(map_iam_error)?;
-    Ok(Json(ApiResponse::new(AuthTokenResponse {
-        access_token: pair.access_token,
-        refresh_token: pair.refresh_token,
-        token_type: "Bearer".to_string(),
-        expires_in: pair.expires_in,
-        mfa_required: false,
-        user: UserResponse::from(&pair.user),
-    })))
+    Ok((
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(ApiResponse::new(AuthTokenResponse {
+            access_token: pair.access_token,
+            refresh_token: pair.refresh_token,
+            token_type: "Bearer".to_string(),
+            expires_in: pair.expires_in,
+            mfa_required: false,
+            user: UserResponse::from(&pair.user),
+        })),
+    )
+        .into_response())
 }
 
 #[utoipa::path(post, path = "/api/v1/auth/mfa/setup", tag = "Auth",
@@ -614,6 +568,32 @@ pub async fn mfa_enable_handler(
     Ok(Json(ApiResponse::new(json!({ "mfa_enabled": true }))))
 }
 
+#[utoipa::path(post, path = "/api/v1/auth/mfa/disable", tag = "Auth",
+    request_body = MfaDisableRequest,
+    responses(
+        (status = 200, description = "MFA disabled after re-authentication"),
+        (status = 401, description = "Invalid password or MFA code", body = ErrorEnvelope),
+    ), security(("bearer_auth" = [])))]
+pub async fn mfa_disable_handler(
+    State(state): State<AppState>,
+    auth: AuthContext,
+    Extension(request_id_ext): Extension<RequestId>,
+    Json(payload): Json<MfaDisableRequest>,
+) -> Result<Json<ApiResponse<serde_json::Value>>, AppError> {
+    let svc = service(&state)?;
+    svc.check_auth_rate_limit("mfa_disable", &auth.user_id.to_string())
+        .map_err(map_iam_error)?;
+    svc.disable_mfa(
+        auth.user_id,
+        &payload.password,
+        &payload.code,
+        Some(&request_id_ext.0),
+    )
+    .await
+    .map_err(map_iam_error)?;
+    Ok(Json(ApiResponse::new(json!({ "mfa_enabled": false }))))
+}
+
 #[utoipa::path(post, path = "/api/v1/auth/refresh", tag = "Auth",
     request_body = RefreshRequest,
     responses(
@@ -624,7 +604,7 @@ pub async fn refresh_handler(
     State(state): State<AppState>,
     Extension(request_id_ext): Extension<RequestId>,
     Json(payload): Json<RefreshRequest>,
-) -> Result<Json<ApiResponse<AuthTokenResponse>>, AppError> {
+) -> Result<Response, AppError> {
     let svc = service(&state)?;
     svc.check_auth_rate_limit("refresh", &sha256_hex(&payload.refresh_token))
         .map_err(map_iam_error)?;
@@ -632,14 +612,18 @@ pub async fn refresh_handler(
         .refresh(&payload.refresh_token, Some(&request_id_ext.0))
         .await
         .map_err(map_iam_error)?;
-    Ok(Json(ApiResponse::new(AuthTokenResponse {
-        access_token: pair.access_token,
-        refresh_token: pair.refresh_token,
-        token_type: "Bearer".to_string(),
-        expires_in: pair.expires_in,
-        mfa_required: false,
-        user: UserResponse::from(&pair.user),
-    })))
+    Ok((
+        [(header::CACHE_CONTROL, "no-store")],
+        Json(ApiResponse::new(AuthTokenResponse {
+            access_token: pair.access_token,
+            refresh_token: pair.refresh_token,
+            token_type: "Bearer".to_string(),
+            expires_in: pair.expires_in,
+            mfa_required: false,
+            user: UserResponse::from(&pair.user),
+        })),
+    )
+        .into_response())
 }
 
 #[utoipa::path(post, path = "/api/v1/auth/logout", tag = "Auth",
@@ -695,22 +679,9 @@ pub async fn list_users_handler(
 ) -> Result<Json<PaginatedResponse<UserResponse>>, AppError> {
     auth.require_permission("users.read")?;
     let pagination = PaginationParams::from_query(query.page, query.per_page)?;
-    let branch_filter = if auth.is_super_admin() {
-        None
-    } else if auth.branch_scopes.is_empty() {
-        // No branch scope and not super admin: only the caller themselves.
-        let me = actor(&state, &auth).await?;
-        return Ok(Json(PaginatedResponse::new(
-            vec![UserResponse::from(&me)],
-            1,
-            pagination.per_page,
-            1,
-        )));
-    } else {
-        Some(auth.branch_scopes.clone())
-    };
+    let actor_user = actor(&state, &auth).await?;
     let (users, total) = service(&state)?
-        .list_users(pagination.page, pagination.per_page, branch_filter)
+        .list_users_for_actor(&actor_user, pagination.page, pagination.per_page)
         .await
         .map_err(map_iam_error)?;
     Ok(Json(PaginatedResponse::new(
@@ -763,14 +734,6 @@ async fn create_user_inner(
     raw_body: &[u8],
 ) -> Result<(StatusCode, Value), AppError> {
     let payload: CreateUserRequest = parse_body(raw_body)?;
-    // A scoped branch admin may only create users inside their own branches
-    // and may not grant high-risk roles.
-    if !auth.is_super_admin() {
-        for branch_id in &payload.branch_scopes {
-            auth.require_branch_scope(*branch_id)?;
-        }
-    }
-    authorize_role_assignment(state, auth, None, &payload.role_ids).await?;
     let actor_user = actor(state, auth).await?;
     let created = service(state)?
         .create_user(
@@ -806,8 +769,11 @@ pub async fn get_user_handler(
     Path(id): Path<Uuid>,
 ) -> Result<Json<ApiResponse<UserResponse>>, AppError> {
     auth.require_permission("users.read")?;
-    let user = service(&state)?.get_user(id).await.map_err(map_iam_error)?;
-    require_user_scope(&auth, &user)?;
+    let actor_user = actor(&state, &auth).await?;
+    let user = service(&state)?
+        .get_user_for_actor(&actor_user, id)
+        .await
+        .map_err(map_iam_error)?;
     Ok(Json(ApiResponse::new(UserResponse::from(&user))))
 }
 
@@ -827,13 +793,6 @@ pub async fn update_user_handler(
 ) -> Result<Json<ApiResponse<UserResponse>>, AppError> {
     auth.require_permission("users.update")?;
     let svc = service(&state)?;
-    let existing = svc.get_user(id).await.map_err(map_iam_error)?;
-    require_user_scope(&auth, &existing)?;
-    if let Some(role_ids) = &payload.role_ids {
-        authorize_role_assignment(&state, &auth, Some(&existing), role_ids).await?;
-    } else {
-        authorize_role_assignment(&state, &auth, Some(&existing), &[]).await?;
-    }
     let actor_user = actor(&state, &auth).await?;
     let updated = svc
         .update_user(
@@ -870,9 +829,6 @@ pub async fn delete_user_handler(
 ) -> Result<Json<ApiResponse<serde_json::Value>>, AppError> {
     auth.require_permission("users.delete")?;
     let svc = service(&state)?;
-    let existing = svc.get_user(id).await.map_err(map_iam_error)?;
-    require_user_scope(&auth, &existing)?;
-    authorize_role_assignment(&state, &auth, Some(&existing), &[]).await?;
     let actor_user = actor(&state, &auth).await?;
     svc.delete_user(&actor_user, id, Some(&request_id_ext.0))
         .await
@@ -1219,8 +1175,9 @@ pub async fn list_audit_logs_handler(
 ) -> Result<Json<PaginatedResponse<AuditLogResponse>>, AppError> {
     auth.require_permission("audit_logs.read")?;
     let pagination = PaginationParams::from_query(query.page, query.per_page)?;
+    let actor_user = actor(&state, &auth).await?;
     let (entries, total) = service(&state)?
-        .list_audit(pagination.page, pagination.per_page)
+        .list_audit(&actor_user, pagination.page, pagination.per_page)
         .await
         .map_err(map_iam_error)?;
     Ok(Json(PaginatedResponse::new(
@@ -1235,6 +1192,7 @@ pub async fn list_audit_logs_handler(
                 action: entry.action,
                 entity_type: entry.entity_type,
                 entity_id: entry.entity_id,
+                branch_id: entry.branch_id,
                 before_value: entry.before_value,
                 after_value: entry.after_value,
                 reason: entry.reason,
@@ -1276,6 +1234,7 @@ pub fn routes() -> Router<AppState> {
         .route("/auth/mfa/verify", post(mfa_verify_handler))
         .route("/auth/mfa/setup", post(mfa_setup_handler))
         .route("/auth/mfa/enable", post(mfa_enable_handler))
+        .route("/auth/mfa/disable", post(mfa_disable_handler))
         .route("/auth/refresh", post(refresh_handler))
         .route("/auth/logout", post(logout_handler))
         .route("/auth/me", get(me_handler))

@@ -33,6 +33,7 @@ fn test_config() -> AppConfig {
         host: "127.0.0.1".to_string(),
         port: 8080,
         database_url: "postgres://pbf_user:password@localhost:5432/pbf_erp".to_string(),
+        migrator_database_url: None,
         database_max_connections: 10,
         database_min_connections: 1,
         database_acquire_timeout: Duration::from_secs(5),

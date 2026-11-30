@@ -16,6 +16,22 @@ pub const GENESIS_HASH: &str = "000000000000000000000000000000000000000000000000
 /// Roles that must use MFA before approval or posting (Sections 6.4 D, 7.1).
 pub const HIGH_RISK_ROLES: [&str; 3] = ["super_admin", "apj", "finance"];
 
+/// Roles a branch administrator may assign. Everything else is deny by
+/// default, including `admin_cabang` itself, to prevent lateral escalation.
+pub const BRANCH_ADMIN_GRANTABLE_ROLES: [&str; 8] = [
+    "sales",
+    "sales_supervisor",
+    "purchasing",
+    "petugas_gudang",
+    "kepala_gudang",
+    "accounting",
+    "hr",
+    "pimpinan",
+];
+
+/// Roles whose holders may only be managed by a super admin.
+pub const PROTECTED_ROLE_CODES: [&str; 4] = ["super_admin", "admin_cabang", "apj", "finance"];
+
 /// Application roles seeded by the S0.3 migration (Section 11.1).
 pub const SEEDED_ROLE_CODES: [&str; 12] = [
     "super_admin",
@@ -42,6 +58,22 @@ pub fn requires_mfa(role_codes: &[String]) -> bool {
     role_codes.iter().any(|code| is_high_risk_role(code))
 }
 
+/// Role grant matrix: deny by default, allow only the explicit owner.
+pub fn role_may_be_granted(actor_roles: &[String], target_role_code: &str) -> bool {
+    if actor_roles.iter().any(|role| role == "super_admin") {
+        return true;
+    }
+    if actor_roles.iter().any(|role| role == "admin_cabang") {
+        return BRANCH_ADMIN_GRANTABLE_ROLES.contains(&target_role_code);
+    }
+    false
+}
+
+/// True when a non-super-admin must not modify this role assignment.
+pub fn is_protected_role(role_code: &str) -> bool {
+    PROTECTED_ROLE_CODES.contains(&role_code)
+}
+
 /// Validates the minimum password policy (Section 7.1: at least 8 characters).
 pub fn validate_password(password: &str) -> Result<(), String> {
     if password.chars().count() < 8 {
@@ -65,6 +97,7 @@ pub struct UserAggregate {
     pub branch_scopes: Vec<Uuid>,
     pub warehouse_scopes: Vec<Uuid>,
     pub mfa_enabled: bool,
+    pub session_version: i64,
     pub last_login_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
 }
@@ -155,6 +188,7 @@ pub struct MakerCheckerDecision {
 pub fn evaluate_maker_checker(
     matrix: &ApprovalMatrixRecord,
     maker_user_id: Uuid,
+    maker_roles: &[String],
     checker_user_id: Uuid,
     checker_roles: &[String],
     checker_mfa_verified: bool,
@@ -169,6 +203,15 @@ pub fn evaluate_maker_checker(
         return MakerCheckerDecision {
             allowed: false,
             reason: "approval matrix is inactive".to_string(),
+        };
+    }
+    if !maker_roles
+        .iter()
+        .any(|role| matrix.maker_role_codes.contains(role))
+    {
+        return MakerCheckerDecision {
+            allowed: false,
+            reason: "maker does not hold a maker role for this document type".to_string(),
         };
     }
     if !checker_roles
@@ -228,7 +271,12 @@ pub struct AccessTokenClaims {
     pub warehouse_scopes: Vec<Uuid>,
     #[serde(default)]
     pub mfa_verified: bool,
+    #[serde(default)]
+    pub session_version: i64,
     pub token_type: String,
+    pub iss: String,
+    pub aud: String,
+    pub jti: String,
     pub exp: i64,
     pub iat: i64,
 }
@@ -243,6 +291,7 @@ pub struct RefreshTokenRecord {
     pub expires_at: DateTime<Utc>,
     pub revoked_at: Option<DateTime<Utc>>,
     pub replaced_by_id: Option<Uuid>,
+    pub mfa_verified: bool,
 }
 
 /// An audit-log row in hash-chain order.
@@ -256,6 +305,7 @@ pub struct AuditEntryRecord {
     pub action: String,
     pub entity_type: Option<String>,
     pub entity_id: Option<String>,
+    pub branch_id: Option<Uuid>,
     pub before_value: Option<Value>,
     pub after_value: Option<Value>,
     pub reason: Option<String>,
@@ -271,12 +321,15 @@ pub struct AuditCheckpointRecord {
     pub to_sequence: i64,
     pub checkpoint_hash: String,
     pub entry_count: i64,
+    pub signature: Option<String>,
 }
 
 /// Canonical payload hashed into `entry_hash` (Section 6.4 D).
 ///
 /// The field order is fixed so the writer and the verifier always hash the
-/// exact same bytes for the same logical entry.
+/// exact same bytes for the same logical entry. `branch_id` is intentionally
+/// outside the hash so audit rows written by S0.3 remain verifiable after the
+/// S0.3.1 migration; it is used only for scoped reads.
 pub fn canonical_audit_payload(entry: &AuditEntryRecord) -> String {
     let json_or_null = |value: &Option<Value>| match value {
         Some(value) => serde_json::to_string(value).unwrap_or_else(|_| "null".to_string()),
@@ -335,6 +388,16 @@ pub fn sha256_hex(raw: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(raw.as_bytes());
     hex::encode(hasher.finalize())
+}
+
+/// Keyed hash for idempotency payloads so request bodies containing
+/// credentials are not exposed to offline guessing if the database leaks.
+pub fn hmac_sha256_hex(key: &[u8], data: &str) -> String {
+    use hmac::{Hmac, Mac};
+    type HmacSha256 = Hmac<Sha256>;
+    let mut mac = HmacSha256::new_from_slice(key).expect("HMAC accepts any key length");
+    mac.update(data.as_bytes());
+    hex::encode(mac.finalize().into_bytes())
 }
 
 // ---------------------------------------------------------------------------
@@ -402,18 +465,22 @@ pub fn totp_code_at(secret_bytes: &[u8], unix_timestamp: i64) -> String {
     format!("{:06}", binary % 1_000_000)
 }
 
-/// Verifies a TOTP code against a base32 secret, allowing one step of drift.
-pub fn verify_totp(secret_base32: &str, code: &str, unix_timestamp: i64) -> bool {
+/// Verifies a TOTP code and returns the matched time-step, or `None`.
+pub fn verify_totp_step(secret_base32: &str, code: &str, unix_timestamp: i64) -> Option<i64> {
     let code = code.trim();
     if code.len() != 6 || !code.chars().all(|c| c.is_ascii_digit()) {
-        return false;
+        return None;
     }
-    let Some(secret_bytes) = base32_decode(secret_base32) else {
-        return false;
-    };
+    let secret_bytes = base32_decode(secret_base32)?;
     [-30_i64, 0, 30]
         .iter()
-        .any(|drift| totp_code_at(&secret_bytes, unix_timestamp + drift) == code)
+        .find(|drift| totp_code_at(&secret_bytes, unix_timestamp + *drift) == code)
+        .map(|drift| (unix_timestamp + drift) / 30)
+}
+
+/// Verifies a TOTP code against a base32 secret, allowing one step of drift.
+pub fn verify_totp(secret_base32: &str, code: &str, unix_timestamp: i64) -> bool {
+    verify_totp_step(secret_base32, code, unix_timestamp).is_some()
 }
 
 #[cfg(test)]
@@ -446,13 +513,62 @@ mod tests {
             is_active: true,
         };
         let maker = Uuid::new_v4();
-        let decision = evaluate_maker_checker(&matrix, maker, maker, &["apj".to_string()], true);
+        let maker_roles = vec!["purchasing".to_string()];
+        let decision = evaluate_maker_checker(
+            &matrix,
+            maker,
+            &maker_roles,
+            maker,
+            &["apj".to_string()],
+            true,
+        );
         assert!(!decision.allowed);
         let checker = Uuid::new_v4();
-        let decision = evaluate_maker_checker(&matrix, maker, checker, &["apj".to_string()], false);
+        let decision = evaluate_maker_checker(
+            &matrix,
+            maker,
+            &maker_roles,
+            checker,
+            &["apj".to_string()],
+            false,
+        );
         assert!(!decision.allowed, "MFA must be enforced: {decision:?}");
-        let decision = evaluate_maker_checker(&matrix, maker, checker, &["apj".to_string()], true);
+        let decision = evaluate_maker_checker(
+            &matrix,
+            maker,
+            &maker_roles,
+            checker,
+            &["apj".to_string()],
+            true,
+        );
         assert!(decision.allowed);
+        let decision = evaluate_maker_checker(
+            &matrix,
+            maker,
+            &["sales".to_string()],
+            checker,
+            &["apj".to_string()],
+            true,
+        );
+        assert!(
+            !decision.allowed,
+            "maker must hold a maker role: {decision:?}"
+        );
+    }
+
+    #[test]
+    fn test_role_grant_matrix_is_deny_by_default() {
+        assert!(role_may_be_granted(
+            &["super_admin".to_string()],
+            "admin_cabang"
+        ));
+        assert!(role_may_be_granted(&["admin_cabang".to_string()], "sales"));
+        assert!(!role_may_be_granted(
+            &["admin_cabang".to_string()],
+            "admin_cabang"
+        ));
+        assert!(!role_may_be_granted(&["admin_cabang".to_string()], "apj"));
+        assert!(!role_may_be_granted(&["sales".to_string()], "sales"));
     }
 
     #[test]
@@ -475,6 +591,7 @@ mod tests {
                 action: action.to_string(),
                 entity_type: Some("users".to_string()),
                 entity_id: None,
+                branch_id: None,
                 before_value: None,
                 after_value: None,
                 reason: None,

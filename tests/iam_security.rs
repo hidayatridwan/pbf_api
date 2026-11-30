@@ -38,6 +38,7 @@ fn app_config() -> AppConfig {
         host: "127.0.0.1".to_string(),
         port: 8080,
         database_url: String::new(),
+        migrator_database_url: None,
         database_max_connections: 2,
         database_min_connections: 1,
         database_acquire_timeout: Duration::from_secs(5),
@@ -50,6 +51,12 @@ fn auth_config() -> AuthConfig {
         jwt_secret: "integration-test-jwt-secret-at-least-32-bytes".to_string(),
         jwt_access_expiry_seconds: 900,
         jwt_refresh_expiry_days: 7,
+        jwt_issuer: "pbf-api".to_string(),
+        jwt_audience: "pbf-clients".to_string(),
+        idempotency_hmac_key: "integration-test-idempotency-hmac-key".to_string(),
+        audit_hmac_key: "integration-test-audit-checkpoint-key".to_string(),
+        mfa_encryption_key: "6465762d6f6e6c792d6d66612d6b65792d33322d62797465732d6c6f6e672121"
+            .to_string(),
         seed_admin_username: None,
         seed_admin_email: None,
         seed_admin_password: None,
@@ -58,22 +65,24 @@ fn auth_config() -> AuthConfig {
     }
 }
 
-async fn test_pool() -> Option<PgPool> {
-    let url = std::env::var("TEST_DATABASE_URL").ok()?;
-    match PgPoolOptions::new()
+async fn test_pool() -> PgPool {
+    let url = std::env::var("TEST_DATABASE_URL")
+        .expect("TEST_DATABASE_URL is required for the IAM integration test");
+    let database_name = url
+        .rsplit('/')
+        .next()
+        .and_then(|value| value.split('?').next())
+        .unwrap_or_default();
+    assert!(
+        database_name.ends_with("_test"),
+        "refusing to reset a database whose name does not end with _test: {database_name}"
+    );
+    PgPoolOptions::new()
         .max_connections(1)
         .acquire_timeout(Duration::from_secs(5))
         .connect(&url)
         .await
-    {
-        Ok(pool) => Some(pool),
-        Err(error) => {
-            eprintln!(
-                "skipping IAM integration test: cannot connect to TEST_DATABASE_URL: {error}"
-            );
-            None
-        }
-    }
+        .expect("connect to TEST_DATABASE_URL")
 }
 
 async fn reset_and_migrate(pool: &PgPool) {
@@ -177,10 +186,26 @@ async fn create_user(
 
 #[tokio::test]
 async fn test_s0_3_iam_security_audit_and_idempotency_end_to_end() {
-    let Some(pool) = test_pool().await else {
-        return;
-    };
+    let pool = test_pool().await;
     reset_and_migrate(&pool).await;
+    let runtime_can_update_audit: bool =
+        sqlx::query_scalar("SELECT has_table_privilege('pbf_runtime', 'audit_logs', 'UPDATE')")
+            .fetch_one(&pool)
+            .await
+            .expect("runtime audit UPDATE privilege");
+    let runtime_can_read_audit: bool =
+        sqlx::query_scalar("SELECT has_table_privilege('pbf_runtime', 'audit_logs', 'SELECT')")
+            .fetch_one(&pool)
+            .await
+            .expect("runtime audit SELECT privilege");
+    assert!(
+        !runtime_can_update_audit,
+        "runtime role must not mutate audit_logs"
+    );
+    assert!(
+        runtime_can_read_audit,
+        "runtime role still needs audit reads for verification"
+    );
     let seeded = seed_super_admin(
         &pool,
         Some(ADMIN_USERNAME),
@@ -238,6 +263,7 @@ async fn test_s0_3_iam_security_audit_and_idempotency_end_to_end() {
     let sales_role = role_id(&app, &admin_access, "sales").await;
     let admin_role = role_id(&app, &admin_access, "admin_cabang").await;
     let apj_role = role_id(&app, &admin_access, "apj").await;
+    let purchasing_role = role_id(&app, &admin_access, "purchasing").await;
 
     let (status, body) = create_user(
         &app,
@@ -273,6 +299,21 @@ async fn test_s0_3_iam_security_audit_and_idempotency_end_to_end() {
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "admin A: {body}");
+
+    let (status, body) = create_user(
+        &app,
+        &admin_access,
+        "it_purchasing",
+        "Purchasing!123",
+        vec![purchasing_role],
+        vec![branch_a],
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "purchasing: {body}");
+    let purchasing_id = body["data"]["id"]
+        .as_str()
+        .expect("purchasing id")
+        .to_string();
 
     let (status, body) = login(&app, "it_sales_a", "SalesPass!123").await;
     assert_eq!(status, StatusCode::OK, "sales login: {body}");
@@ -318,6 +359,53 @@ async fn test_s0_3_iam_security_audit_and_idempotency_end_to_end() {
         "branch admin must not see branch B users"
     );
 
+    let (status, body) = create_user(
+        &app,
+        &admin_access,
+        "it_multi_branch",
+        "MultiBranch!123",
+        vec![sales_role],
+        vec![branch_a, branch_b],
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "multi-branch user: {body}");
+    let multi_branch_id = body["data"]["id"]
+        .as_str()
+        .expect("multi-branch id")
+        .to_string();
+    let (status, body) = call(
+        &app,
+        Method::GET,
+        "/api/v1/users?per_page=100",
+        Some(&admin_a_access),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        body["data"]
+            .as_array()
+            .expect("users")
+            .iter()
+            .all(|user| user["id"].as_str() != Some(multi_branch_id.as_str())),
+        "a user spanning another branch must not leak into the scoped list"
+    );
+    let (status, _) = call(
+        &app,
+        Method::GET,
+        &format!("/api/v1/users/{multi_branch_id}"),
+        Some(&admin_a_access),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "partially visible multi-branch user is rejected"
+    );
+
     let (status, _) = call(
         &app,
         Method::GET,
@@ -328,6 +416,26 @@ async fn test_s0_3_iam_security_audit_and_idempotency_end_to_end() {
     )
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN, "cross-branch read rejected");
+
+    let (status, body) = call(
+        &app,
+        Method::GET,
+        "/api/v1/audit-logs?per_page=100",
+        Some(&admin_a_access),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "scoped audit list: {body}");
+    let branch_b_text = branch_b.to_string();
+    assert!(
+        body["data"]
+            .as_array()
+            .expect("audit rows")
+            .iter()
+            .all(|entry| entry["branch_id"].as_str() != Some(branch_b_text.as_str())),
+        "branch admin must not read branch B audit entries"
+    );
 
     let (status, _) = create_user(
         &app,
@@ -357,6 +465,86 @@ async fn test_s0_3_iam_security_audit_and_idempotency_end_to_end() {
         status,
         StatusCode::FORBIDDEN,
         "branch admin cannot grant APJ"
+    );
+
+    let (status, _) = create_user(
+        &app,
+        &admin_a_access,
+        "it_escalated_admin",
+        "Escalated!123",
+        vec![admin_role],
+        vec![branch_a],
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "branch admin cannot grant branch-admin role"
+    );
+
+    let foreign_warehouse = Uuid::new_v4();
+    let (status, _) = create_user(
+        &app,
+        &admin_a_access,
+        "it_warehouse_escalation",
+        "Escalated!123",
+        vec![sales_role],
+        vec![branch_a],
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    let warehouse_user_id: Uuid =
+        sqlx::query_scalar("SELECT id FROM users WHERE username = 'it_warehouse_escalation'")
+            .fetch_one(&pool)
+            .await
+            .expect("warehouse escalation user");
+    let (status, _) = call(
+        &app,
+        Method::PUT,
+        &format!("/api/v1/users/{warehouse_user_id}"),
+        Some(&admin_a_access),
+        None,
+        Some(json!({ "warehouse_scopes": [foreign_warehouse] })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "branch admin cannot assign a warehouse outside its scope"
+    );
+
+    let (status, _) = call(
+        &app,
+        Method::PUT,
+        &format!("/api/v1/users/{sales_a_id}"),
+        Some(&admin_a_access),
+        None,
+        Some(json!({ "branch_scopes": [branch_b] })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "branch admin cannot move a user to another branch"
+    );
+
+    let (status, _) = call(
+        &app,
+        Method::PUT,
+        &format!("/api/v1/users/{sales_a_id}"),
+        Some(&admin_a_access),
+        None,
+        Some(json!({
+            "role_ids": [sales_role],
+            "branch_scopes": [branch_a, branch_b]
+        })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "branch admin cannot append a foreign branch scope"
     );
 
     // --- Refresh rotation and reuse detection ------------------------------
@@ -405,6 +593,51 @@ async fn test_s0_3_iam_security_audit_and_idempotency_end_to_end() {
         status,
         StatusCode::UNAUTHORIZED,
         "reuse detection revokes the whole family"
+    );
+
+    // --- Concurrent refresh rotation is atomic -----------------------------
+    let concurrent_url =
+        std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL for concurrency test");
+    let concurrent_pool = PgPoolOptions::new()
+        .max_connections(5)
+        .connect(&concurrent_url)
+        .await
+        .expect("concurrent pool");
+    let concurrent_app = build_app_router(AppState::with_auth_config(
+        app_config(),
+        concurrent_pool,
+        auth_config(),
+    ));
+    let (status, body) = login(&concurrent_app, "it_sales_a", "SalesPass!123").await;
+    assert_eq!(status, StatusCode::OK);
+    let concurrent_refresh = body["data"]["refresh_token"]
+        .as_str()
+        .expect("concurrent refresh token")
+        .to_string();
+    let first = call(
+        &concurrent_app,
+        Method::POST,
+        "/api/v1/auth/refresh",
+        None,
+        None,
+        Some(json!({ "refresh_token": concurrent_refresh })),
+    );
+    let second = call(
+        &concurrent_app,
+        Method::POST,
+        "/api/v1/auth/refresh",
+        None,
+        None,
+        Some(json!({ "refresh_token": concurrent_refresh })),
+    );
+    let (first, second) = tokio::join!(first, second);
+    let successes = [&first, &second]
+        .iter()
+        .filter(|(status, _)| *status == StatusCode::OK)
+        .count();
+    assert_eq!(
+        successes, 1,
+        "exactly one concurrent refresh may rotate the token: {first:?} {second:?}"
     );
 
     // --- Logout revokes the family -----------------------------------------
@@ -459,7 +692,7 @@ async fn test_s0_3_iam_security_audit_and_idempotency_end_to_end() {
         "/api/v1/approvals/check",
         Some(&apj_unverified_access),
         None,
-        Some(json!({ "document_type": "purchase_order", "maker_user_id": sales_a_id })),
+        Some(json!({ "document_type": "purchase_order", "maker_user_id": purchasing_id })),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "approval check: {body}");
@@ -478,8 +711,11 @@ async fn test_s0_3_iam_security_audit_and_idempotency_end_to_end() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "MFA setup: {body}");
-    let secret = body["data"]["secret"].as_str().expect("MFA secret");
-    let secret_bytes = base32_decode(secret).expect("valid base32 secret");
+    let secret = body["data"]["secret"]
+        .as_str()
+        .expect("MFA secret")
+        .to_string();
+    let secret_bytes = base32_decode(&secret).expect("valid base32 secret");
     let code = totp_code_at(&secret_bytes, Utc::now().timestamp());
 
     let (status, body) = call(
@@ -492,6 +728,20 @@ async fn test_s0_3_iam_security_audit_and_idempotency_end_to_end() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "MFA enable: {body}");
+    let stored_secret: String =
+        sqlx::query_scalar("SELECT secret FROM user_mfa WHERE user_id = $1")
+            .bind(Uuid::parse_str(&apj_id).expect("APJ UUID"))
+            .fetch_one(&pool)
+            .await
+            .expect("stored MFA secret");
+    assert!(
+        stored_secret.starts_with("v1:"),
+        "TOTP seed must be encrypted at rest"
+    );
+    assert!(
+        !stored_secret.contains(&secret),
+        "plaintext TOTP seed must never be stored"
+    );
 
     let (status, body) = login(&app, "it_apj", "ApjPassword!123").await;
     assert_eq!(status, StatusCode::OK);
@@ -500,13 +750,15 @@ async fn test_s0_3_iam_security_audit_and_idempotency_end_to_end() {
         .as_str()
         .expect("MFA challenge")
         .to_string();
+    let replay_token = mfa_token.clone();
+    let verify_code = code.clone();
     let (status, body) = call(
         &app,
         Method::POST,
         "/api/v1/auth/mfa/verify",
         None,
         None,
-        Some(json!({ "mfa_token": mfa_token, "code": code })),
+        Some(json!({ "mfa_token": mfa_token, "code": verify_code.clone() })),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "MFA verify: {body}");
@@ -514,6 +766,46 @@ async fn test_s0_3_iam_security_audit_and_idempotency_end_to_end() {
         .as_str()
         .expect("verified APJ access")
         .to_string();
+    let apj_refresh = body["data"]["refresh_token"]
+        .as_str()
+        .expect("verified APJ refresh")
+        .to_string();
+
+    let (status, _) = call(
+        &app,
+        Method::POST,
+        "/api/v1/auth/mfa/verify",
+        None,
+        None,
+        Some(json!({ "mfa_token": replay_token, "code": verify_code.clone() })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "MFA challenge is one-time"
+    );
+
+    let (status, body) = login(&app, "it_apj", "ApjPassword!123").await;
+    assert_eq!(status, StatusCode::OK);
+    let second_challenge = body["data"]["mfa_token"]
+        .as_str()
+        .expect("second MFA challenge")
+        .to_string();
+    let (status, _) = call(
+        &app,
+        Method::POST,
+        "/api/v1/auth/mfa/verify",
+        None,
+        None,
+        Some(json!({ "mfa_token": second_challenge, "code": verify_code })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "a TOTP step cannot be replayed in a new challenge"
+    );
 
     let (status, body) = call(
         &app,
@@ -521,13 +813,42 @@ async fn test_s0_3_iam_security_audit_and_idempotency_end_to_end() {
         "/api/v1/approvals/check",
         Some(&apj_access),
         None,
-        Some(json!({ "document_type": "purchase_order", "maker_user_id": sales_a_id })),
+        Some(json!({ "document_type": "purchase_order", "maker_user_id": purchasing_id })),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
         body["data"]["allowed"], true,
         "APJ with MFA may approve another user's document: {body}"
+    );
+
+    let (status, body) = call(
+        &app,
+        Method::POST,
+        "/api/v1/auth/refresh",
+        None,
+        None,
+        Some(json!({ "refresh_token": apj_refresh })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "MFA session refresh: {body}");
+    let apj_refreshed_access = body["data"]["access_token"]
+        .as_str()
+        .expect("refreshed APJ access")
+        .to_string();
+    let (status, body) = call(
+        &app,
+        Method::POST,
+        "/api/v1/approvals/check",
+        Some(&apj_refreshed_access),
+        None,
+        Some(json!({ "document_type": "purchase_order", "maker_user_id": purchasing_id })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body["data"]["allowed"], true,
+        "refresh must preserve MFA verification: {body}"
     );
 
     let (status, body) = call(
@@ -543,6 +864,67 @@ async fn test_s0_3_iam_security_audit_and_idempotency_end_to_end() {
     assert_eq!(
         body["data"]["allowed"], false,
         "maker cannot approve their own document"
+    );
+
+    let fresh_code = totp_code_at(&secret_bytes, Utc::now().timestamp());
+    let (status, _) = call(
+        &app,
+        Method::POST,
+        "/api/v1/auth/mfa/disable",
+        Some(&apj_access),
+        None,
+        Some(json!({ "password": "wrong-password", "code": fresh_code })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "MFA disable requires the account password"
+    );
+    let (status, body) = call(
+        &app,
+        Method::POST,
+        "/api/v1/auth/mfa/disable",
+        Some(&apj_access),
+        None,
+        Some(json!({ "password": "ApjPassword!123", "code": fresh_code })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "disable MFA: {body}");
+    let (status, _) = call(
+        &app,
+        Method::GET,
+        "/api/v1/auth/me",
+        Some(&apj_access),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "MFA disable revokes existing sessions"
+    );
+    let (status, body) = login(&app, "it_apj", "ApjPassword!123").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["data"]["mfa_required"], false);
+    let apj_plain_access = body["data"]["access_token"]
+        .as_str()
+        .expect("APJ access without MFA")
+        .to_string();
+    let (status, body) = call(
+        &app,
+        Method::POST,
+        "/api/v1/approvals/check",
+        Some(&apj_plain_access),
+        None,
+        Some(json!({ "document_type": "purchase_order", "maker_user_id": purchasing_id })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        body["data"]["allowed"], false,
+        "high-risk approval is blocked after MFA is disabled"
     );
 
     // --- Idempotency replay and payload conflict ---------------------------
@@ -631,6 +1013,20 @@ async fn test_s0_3_iam_security_audit_and_idempotency_end_to_end() {
         status_text, "failed",
         "failed attempts are not left in progress"
     );
+    let (status, _) = call(
+        &app,
+        Method::POST,
+        "/api/v1/users",
+        Some(&admin_access),
+        Some("it-idem-key-2"),
+        Some(failed_payload),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "a failed idempotency lease can be retried instead of staying stuck"
+    );
 
     // --- Audit chain and tamper detection ----------------------------------
     let (status, body) = call(
@@ -663,6 +1059,20 @@ async fn test_s0_3_iam_security_audit_and_idempotency_end_to_end() {
         body["data"]["checked_entries"].as_u64().unwrap_or(0) > 0,
         "chain has entries"
     );
+    let (status, body) = call(
+        &app,
+        Method::POST,
+        "/api/v1/audit-logs/verify-chain",
+        Some(&admin_access),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "verify signed checkpoint: {body}");
+    assert_eq!(
+        body["data"]["valid"], true,
+        "signed checkpoint remains valid"
+    );
 
     sqlx::query("UPDATE audit_logs SET reason = 'tampered' WHERE sequence_no = 1")
         .execute(&pool)
@@ -684,12 +1094,214 @@ async fn test_s0_3_iam_security_audit_and_idempotency_end_to_end() {
         "first tampered sequence is reported"
     );
 
+    // --- Inactive roles stop granting permissions and revoke sessions -----
+    let (status, body) = call(
+        &app,
+        Method::GET,
+        "/api/v1/permissions",
+        Some(&admin_access),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let users_read_permission = body["data"]
+        .as_array()
+        .expect("permissions")
+        .iter()
+        .find(|permission| permission["code"] == "users.read")
+        .and_then(|permission| permission["id"].as_str())
+        .expect("users.read permission")
+        .to_string();
+
+    let (status, body) = call(
+        &app,
+        Method::POST,
+        "/api/v1/roles",
+        Some(&admin_access),
+        None,
+        Some(json!({
+            "code": "it_reader",
+            "name": "Integration Reader",
+            "description": "Temporary test role",
+            "is_active": true,
+            "permission_ids": [users_read_permission],
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "temporary role: {body}");
+    let reader_role_id = body["data"]["id"]
+        .as_str()
+        .expect("reader role id")
+        .to_string();
+
+    let (status, body) = create_user(
+        &app,
+        &admin_access,
+        "it_reader_user",
+        "ReaderPass!123",
+        vec![Uuid::parse_str(&reader_role_id).expect("role UUID")],
+        vec![branch_a],
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "reader user: {body}");
+
+    let (status, body) = login(&app, "it_reader_user", "ReaderPass!123").await;
+    assert_eq!(status, StatusCode::OK);
+    let reader_access = body["data"]["access_token"]
+        .as_str()
+        .expect("reader access")
+        .to_string();
+    let (status, body) = call(
+        &app,
+        Method::GET,
+        "/api/v1/auth/me",
+        Some(&reader_access),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        body["data"]["permissions"]
+            .as_array()
+            .expect("permissions")
+            .iter()
+            .any(|permission| permission == "users.read"),
+        "active role grants its permission"
+    );
+
+    let (status, body) = call(
+        &app,
+        Method::PUT,
+        &format!("/api/v1/roles/{reader_role_id}"),
+        Some(&admin_access),
+        None,
+        Some(json!({
+            "code": "it_reader",
+            "name": "Integration Reader",
+            "is_active": false,
+            "permission_ids": [users_read_permission],
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "deactivate role: {body}");
+    let (status, _) = call(
+        &app,
+        Method::GET,
+        "/api/v1/auth/me",
+        Some(&reader_access),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "role change invalidates existing access tokens"
+    );
+    let (status, body) = login(&app, "it_reader_user", "ReaderPass!123").await;
+    assert_eq!(status, StatusCode::OK);
+    let reader_access = body["data"]["access_token"]
+        .as_str()
+        .expect("reader access after role change")
+        .to_string();
+    let (status, body) = call(
+        &app,
+        Method::GET,
+        "/api/v1/auth/me",
+        Some(&reader_access),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        !body["data"]["permissions"]
+            .as_array()
+            .expect("permissions")
+            .iter()
+            .any(|permission| permission == "users.read"),
+        "inactive role grants no permission"
+    );
+
+    // --- Case-insensitive identity uniqueness ------------------------------
+    let (status, body) = create_user(
+        &app,
+        &admin_access,
+        "CaseUser",
+        "CasePass!123",
+        vec![sales_role],
+        vec![branch_a],
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "case user: {body}");
+    let (status, _) = create_user(
+        &app,
+        &admin_access,
+        "caseuser",
+        "CasePass!123",
+        vec![sales_role],
+        vec![branch_a],
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "username uniqueness is case-insensitive"
+    );
+    let (status, _) = login(&app, "CASEUSER", "CasePass!123").await;
+    assert_eq!(status, StatusCode::OK, "login remains case-insensitive");
+
+    let (status, body) = call(
+        &app,
+        Method::POST,
+        "/api/v1/users",
+        Some(&admin_access),
+        None,
+        Some(json!({
+            "username": "email_case_one",
+            "email": "EmailCase@example.com",
+            "password": "EmailPass!123",
+            "full_name": "Email Case One",
+            "role_ids": [sales_role],
+            "branch_scopes": [branch_a],
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "email case user: {body}");
+    let (status, _) = call(
+        &app,
+        Method::POST,
+        "/api/v1/users",
+        Some(&admin_access),
+        None,
+        Some(json!({
+            "username": "email_case_two",
+            "email": "emailcase@example.com",
+            "password": "EmailPass!123",
+            "full_name": "Email Case Two",
+            "role_ids": [sales_role],
+            "branch_scopes": [branch_a],
+        })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "email uniqueness is case-insensitive"
+    );
+
     // --- Password rotation revokes live refresh tokens ---------------------
     let (status, body) = login(&app, "it_sales_a", "SalesPass!123").await;
     assert_eq!(status, StatusCode::OK);
     let pre_rotation_refresh = body["data"]["refresh_token"]
         .as_str()
         .expect("pre-rotation refresh")
+        .to_string();
+    let pre_rotation_access = body["data"]["access_token"]
+        .as_str()
+        .expect("pre-rotation access")
         .to_string();
 
     let (status, body) = call(
@@ -702,6 +1314,20 @@ async fn test_s0_3_iam_security_audit_and_idempotency_end_to_end() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "password update: {body}");
+    let (status, _) = call(
+        &app,
+        Method::GET,
+        "/api/v1/auth/me",
+        Some(&pre_rotation_access),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "password change invalidates existing access tokens"
+    );
     let (status, _) = call(
         &app,
         Method::POST,

@@ -4,6 +4,8 @@
 //! adapters. Business rules never live here; they are in the domain and are
 //! orchestrated by the application layer through its ports.
 
+use aes_gcm::aead::{Aead, KeyInit};
+use aes_gcm::{Aes256Gcm, Nonce};
 use argon2::Argon2;
 use argon2::password_hash::rand_core::OsRng;
 use argon2::password_hash::{PasswordHash, PasswordHasher as _, PasswordVerifier as _, SaltString};
@@ -16,8 +18,8 @@ use uuid::Uuid;
 
 use super::application::{
     AuditEvent, BoxFuture, CreateUserInput, IamError, IamRepositoryPort, IdempotencyBegin,
-    IdempotencyRecord, MfaRecord, PasswordHasherPort, TokenIssuerPort, UpdateUserInput,
-    UpsertApprovalMatrixInput, UpsertRoleInput,
+    IdempotencyRecord, MfaRecord, MfaSecretCipherPort, PasswordHasherPort, RefreshRotation,
+    SessionState, TokenIssuerPort, UpdateUserInput, UpsertApprovalMatrixInput, UpsertRoleInput,
 };
 use super::domain::{
     AccessTokenClaims, ApprovalMatrixRecord, AuditCheckpointRecord, AuditEntryRecord,
@@ -26,6 +28,91 @@ use super::domain::{
 };
 
 const AUDIT_CHAIN_LOCK_KEY: i64 = 9_182_730_001;
+
+/// Appends an audit row inside the caller's transaction. Business mutations
+/// and their audit entry therefore commit or roll back together.
+async fn append_audit_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    event: AuditEvent,
+) -> Result<AuditEntryRecord, IamError> {
+    let AuditEvent {
+        request_id,
+        actor_user_id,
+        actor_username,
+        actor_roles,
+        action,
+        entity_type,
+        entity_id,
+        branch_id,
+        before_value,
+        after_value,
+        reason,
+    } = event;
+    // Serialize chain appends so prev_hash/sequence never race.
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(AUDIT_CHAIN_LOCK_KEY)
+        .execute(&mut **tx)
+        .await
+        .map_err(db_error)?;
+    let last = sqlx::query(
+        "SELECT sequence_no, entry_hash FROM audit_logs ORDER BY sequence_no DESC LIMIT 1",
+    )
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(db_error)?;
+    let (sequence_no, prev_hash) = match &last {
+        Some(row) => {
+            let seq: i64 = row.try_get("sequence_no").map_err(db_error)?;
+            let hash: String = row.try_get("entry_hash").map_err(db_error)?;
+            (seq + 1, hash)
+        }
+        None => (1, super::domain::GENESIS_HASH.to_string()),
+    };
+    let created_at = Utc::now();
+    let created_at =
+        DateTime::<Utc>::from_timestamp_micros(created_at.timestamp_micros()).unwrap_or(created_at);
+    let mut entry = AuditEntryRecord {
+        sequence_no,
+        request_id: request_id.clone(),
+        actor_user_id,
+        actor_username: actor_username.clone(),
+        actor_roles: actor_roles.clone(),
+        action: action.clone(),
+        entity_type: entity_type.clone(),
+        entity_id: entity_id.clone(),
+        branch_id,
+        before_value: before_value.clone(),
+        after_value: after_value.clone(),
+        reason: reason.clone(),
+        prev_hash: prev_hash.clone(),
+        entry_hash: String::new(),
+        created_at,
+    };
+    entry.entry_hash = compute_entry_hash(&prev_hash, &canonical_audit_payload(&entry));
+    sqlx::query(
+        r#"INSERT INTO audit_logs (sequence_no, request_id, actor_user_id, actor_username, actor_roles, action, entity_type, entity_id, branch_id, before_value, after_value, reason, prev_hash, entry_hash, created_at)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)"#,
+    )
+    .bind(sequence_no)
+    .bind(&request_id)
+    .bind(actor_user_id)
+    .bind(&actor_username)
+    .bind(&actor_roles)
+    .bind(&action)
+    .bind(&entity_type)
+    .bind(&entity_id)
+    .bind(branch_id)
+    .bind(&before_value)
+    .bind(&after_value)
+    .bind(&reason)
+    .bind(&prev_hash)
+    .bind(&entry.entry_hash)
+    .bind(created_at)
+    .execute(&mut **tx)
+    .await
+    .map_err(db_error)?;
+    Ok(entry)
+}
 
 /// Argon2id password hasher (D5, Section 10).
 #[derive(Debug, Default, Clone, Copy)]
@@ -50,15 +137,96 @@ impl PasswordHasherPort for Argon2PasswordHasher {
     }
 }
 
+/// AES-256-GCM encryption for TOTP seeds stored in `user_mfa`.
+pub struct AesGcmMfaCipher {
+    cipher: Aes256Gcm,
+}
+
+impl AesGcmMfaCipher {
+    pub fn new(key_hex: &str) -> Result<Self, IamError> {
+        let key = hex::decode(key_hex.trim())
+            .map_err(|_| IamError::Internal("MFA encryption key must be hex".to_string()))?;
+        if key.len() != 32 {
+            return Err(IamError::Internal(
+                "MFA encryption key must be 32 bytes (64 hex characters)".to_string(),
+            ));
+        }
+        let cipher = Aes256Gcm::new_from_slice(&key)
+            .map_err(|_| IamError::Internal("invalid MFA encryption key".to_string()))?;
+        Ok(Self { cipher })
+    }
+}
+
+impl MfaSecretCipherPort for AesGcmMfaCipher {
+    fn encrypt(&self, plaintext: &str) -> Result<String, IamError> {
+        use rand::RngCore;
+        let mut nonce = [0_u8; 12];
+        rand::thread_rng().fill_bytes(&mut nonce);
+        let ciphertext = self
+            .cipher
+            .encrypt(Nonce::from_slice(&nonce), plaintext.as_bytes())
+            .map_err(|_| IamError::Internal("MFA secret encryption failed".to_string()))?;
+        Ok(format!(
+            "v1:{}:{}",
+            hex::encode(nonce),
+            hex::encode(ciphertext)
+        ))
+    }
+
+    fn decrypt(&self, ciphertext: &str) -> Result<String, IamError> {
+        let mut parts = ciphertext.split(':');
+        let version = parts.next().unwrap_or_default();
+        let nonce = parts.next().unwrap_or_default();
+        let payload = parts.next().unwrap_or_default();
+        if version != "v1" || parts.next().is_some() {
+            return Err(IamError::Internal(
+                "unsupported MFA secret format".to_string(),
+            ));
+        }
+        let nonce =
+            hex::decode(nonce).map_err(|_| IamError::Internal("invalid MFA nonce".to_string()))?;
+        let payload = hex::decode(payload)
+            .map_err(|_| IamError::Internal("invalid MFA ciphertext".to_string()))?;
+        if nonce.len() != 12 {
+            return Err(IamError::Internal("invalid MFA nonce".to_string()));
+        }
+        let plaintext = self
+            .cipher
+            .decrypt(Nonce::from_slice(&nonce), payload.as_ref())
+            .map_err(|_| IamError::Internal("MFA secret decryption failed".to_string()))?;
+        String::from_utf8(plaintext)
+            .map_err(|_| IamError::Internal("invalid MFA secret".to_string()))
+    }
+}
+
 /// HS256 JWT issuer/verifier for access and MFA-challenge tokens.
 #[derive(Clone)]
 pub struct JwtTokenIssuer {
     secret: String,
+    issuer: String,
+    audience: String,
 }
 
 impl JwtTokenIssuer {
-    pub fn new(secret: String) -> Self {
-        Self { secret }
+    pub fn new(secret: String, issuer: String, audience: String) -> Self {
+        Self {
+            secret,
+            issuer,
+            audience,
+        }
+    }
+
+    fn validation(&self, expected_type: &str) -> Validation {
+        let mut validation = Validation::default();
+        validation.set_issuer(&[self.issuer.as_str()]);
+        validation.set_audience(&[self.audience.as_str()]);
+        validation.required_spec_claims = ["exp", "iss", "aud"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        validation.validate_exp = true;
+        let _ = expected_type;
+        validation
     }
 
     fn encode_claims(&self, claims: &AccessTokenClaims) -> Result<String, IamError> {
@@ -78,7 +246,7 @@ impl JwtTokenIssuer {
         let data = decode::<AccessTokenClaims>(
             token,
             &DecodingKey::from_secret(self.secret.as_bytes()),
-            &Validation::default(),
+            &self.validation(expected_type),
         )
         .map_err(|_| IamError::TokenInvalid)?;
         if data.claims.token_type != expected_type {
@@ -129,6 +297,7 @@ fn row_to_user(row: &sqlx::postgres::PgRow) -> Result<UserAggregate, IamError> {
         branch_scopes: row.try_get("branch_scopes").map_err(db_error)?,
         warehouse_scopes: row.try_get("warehouse_scopes").map_err(db_error)?,
         mfa_enabled: row.try_get("mfa_enabled").map_err(db_error)?,
+        session_version: row.try_get("session_version").map_err(db_error)?,
         last_login_at: row.try_get("last_login_at").map_err(db_error)?,
         created_at: row.try_get("created_at").map_err(db_error)?,
     })
@@ -136,7 +305,7 @@ fn row_to_user(row: &sqlx::postgres::PgRow) -> Result<UserAggregate, IamError> {
 
 const USER_SELECT: &str = r#"
     SELECT u.id, u.username, u.email, u.password_hash, u.full_name, u.is_active,
-           u.last_login_at, u.created_at,
+           u.session_version, u.last_login_at, u.created_at,
            COALESCE(array_agg(DISTINCT r.code) FILTER (WHERE r.code IS NOT NULL), '{}') AS roles,
            COALESCE(array_agg(DISTINCT r.id) FILTER (WHERE r.id IS NOT NULL), '{}') AS role_ids,
            COALESCE(array_agg(DISTINCT p.code) FILTER (WHERE p.code IS NOT NULL), '{}') AS permissions,
@@ -145,7 +314,7 @@ const USER_SELECT: &str = r#"
            COALESCE((SELECT m.is_enabled FROM user_mfa m WHERE m.user_id = u.id), FALSE) AS mfa_enabled
     FROM users u
     LEFT JOIN user_roles ur ON ur.user_id = u.id
-    LEFT JOIN roles r ON r.id = ur.role_id AND r.deleted_at IS NULL
+    LEFT JOIN roles r ON r.id = ur.role_id AND r.deleted_at IS NULL AND r.is_active = TRUE
     LEFT JOIN role_permissions rp ON rp.role_id = r.id
     LEFT JOIN permissions p ON p.id = rp.permission_id
 "#;
@@ -243,36 +412,39 @@ impl IamRepositoryPort for SqlxIamRepository {
 
     fn create_user(
         &self,
+        id: Uuid,
         input: &CreateUserInput,
         password_hash: &str,
         created_by: Option<Uuid>,
+        audit: AuditEvent,
     ) -> BoxFuture<'_, Result<UserAggregate, IamError>> {
         let input = input.clone();
         let password_hash = password_hash.to_string();
         Box::pin(async move {
             let mut tx = self.pool.begin().await.map_err(db_error)?;
-            let row = sqlx::query(
-                "INSERT INTO users (username, email, password_hash, full_name, created_by) VALUES ($1, $2, $3, $4, $5) RETURNING id",
+            sqlx::query(
+                "INSERT INTO users (id, username, email, password_hash, full_name, created_by) VALUES ($1, $2, $3, $4, $5, $6)",
             )
+            .bind(id)
             .bind(input.username.trim())
             .bind(input.email.trim())
             .bind(&password_hash)
             .bind(input.full_name.trim())
             .bind(created_by)
-            .fetch_one(&mut *tx)
+            .execute(&mut *tx)
             .await
             .map_err(db_error)?;
-            let user_id: Uuid = row.try_get("id").map_err(db_error)?;
             self.replace_user_bindings(
                 &mut tx,
-                user_id,
+                id,
                 &input.role_ids,
                 &input.branch_scopes,
                 &input.warehouse_scopes,
             )
             .await?;
+            append_audit_tx(&mut tx, audit).await?;
             tx.commit().await.map_err(db_error)?;
-            self.find_user_by_id(user_id)
+            self.find_user_by_id(id)
                 .await?
                 .ok_or_else(|| IamError::Internal("created user could not be reloaded".to_string()))
         })
@@ -283,25 +455,37 @@ impl IamRepositoryPort for SqlxIamRepository {
         page: u64,
         per_page: u64,
         branch_filter: Option<Vec<Uuid>>,
+        warehouse_filter: Option<Vec<Uuid>>,
     ) -> BoxFuture<'_, Result<(Vec<UserAggregate>, u64), IamError>> {
         Box::pin(async move {
             let offset = (page.saturating_sub(1) * per_page) as i64;
             let (rows, total_row) = match &branch_filter {
                 Some(branches) => {
+                    let warehouses = warehouse_filter.unwrap_or_default();
                     let sql = format!(
-                        "{USER_SELECT} WHERE u.deleted_at IS NULL AND (u.id IN (SELECT user_id FROM user_scopes WHERE branch_id = ANY($1))) GROUP BY u.id ORDER BY u.created_at DESC LIMIT $2 OFFSET $3"
+                        "{USER_SELECT} WHERE u.deleted_at IS NULL \
+                         AND EXISTS (SELECT 1 FROM user_scopes us WHERE us.user_id = u.id AND us.branch_id = ANY($1)) \
+                         AND NOT EXISTS (SELECT 1 FROM user_scopes us WHERE us.user_id = u.id AND us.branch_id IS NOT NULL AND NOT (us.branch_id = ANY($1))) \
+                         AND NOT EXISTS (SELECT 1 FROM user_scopes us WHERE us.user_id = u.id AND us.warehouse_id IS NOT NULL AND NOT (us.warehouse_id = ANY($2))) \
+                         GROUP BY u.id ORDER BY u.created_at DESC LIMIT $3 OFFSET $4"
                     );
                     let rows = sqlx::query(&sql)
                         .bind(branches)
+                        .bind(&warehouses)
                         .bind(per_page as i64)
                         .bind(offset)
                         .fetch_all(&self.pool)
                         .await
                         .map_err(db_error)?;
                     let total_row = sqlx::query(
-                        "SELECT COUNT(DISTINCT u.id) AS total FROM users u JOIN user_scopes us ON us.user_id = u.id WHERE u.deleted_at IS NULL AND us.branch_id = ANY($1)",
+                        "SELECT COUNT(DISTINCT u.id) AS total FROM users u \
+                         WHERE u.deleted_at IS NULL \
+                         AND EXISTS (SELECT 1 FROM user_scopes us WHERE us.user_id = u.id AND us.branch_id = ANY($1)) \
+                         AND NOT EXISTS (SELECT 1 FROM user_scopes us WHERE us.user_id = u.id AND us.branch_id IS NOT NULL AND NOT (us.branch_id = ANY($1))) \
+                         AND NOT EXISTS (SELECT 1 FROM user_scopes us WHERE us.user_id = u.id AND us.warehouse_id IS NOT NULL AND NOT (us.warehouse_id = ANY($2)))",
                     )
                     .bind(branches)
+                    .bind(&warehouses)
                     .fetch_one(&self.pool)
                     .await
                     .map_err(db_error)?;
@@ -339,6 +523,7 @@ impl IamRepositoryPort for SqlxIamRepository {
         id: Uuid,
         input: &UpdateUserInput,
         password_hash: Option<String>,
+        audit: AuditEvent,
     ) -> BoxFuture<'_, Result<UserAggregate, IamError>> {
         let input = input.clone();
         Box::pin(async move {
@@ -382,8 +567,8 @@ impl IamRepositoryPort for SqlxIamRepository {
                 .await?;
             }
             // Role/scope/password changes and deactivation revoke all refresh
-            // tokens; short-lived access tokens expire on their own (Section
-            // 6.4 D).
+            // tokens and invalidate access tokens through session_version
+            // (Section 6.4 D).
             let authorization_changed = input.role_ids.is_some()
                 || input.branch_scopes.is_some()
                 || input.warehouse_scopes.is_some();
@@ -395,7 +580,15 @@ impl IamRepositoryPort for SqlxIamRepository {
                 .execute(&mut *tx)
                 .await
                 .map_err(db_error)?;
+                sqlx::query(
+                    "UPDATE users SET session_version = session_version + 1, updated_at = NOW() WHERE id = $1",
+                )
+                .bind(id)
+                .execute(&mut *tx)
+                .await
+                .map_err(db_error)?;
             }
+            append_audit_tx(&mut tx, audit).await?;
             tx.commit().await.map_err(db_error)?;
             self.find_user_by_id(id)
                 .await?
@@ -403,13 +596,14 @@ impl IamRepositoryPort for SqlxIamRepository {
         })
     }
 
-    fn soft_delete_user(&self, id: Uuid) -> BoxFuture<'_, Result<(), IamError>> {
+    fn soft_delete_user(&self, id: Uuid, audit: AuditEvent) -> BoxFuture<'_, Result<(), IamError>> {
         Box::pin(async move {
+            let mut tx = self.pool.begin().await.map_err(db_error)?;
             let result = sqlx::query(
-                "UPDATE users SET is_active = FALSE, deleted_at = NOW(), updated_at = NOW() WHERE id = $1 AND deleted_at IS NULL",
+                "UPDATE users SET is_active = FALSE, deleted_at = NOW(), session_version = session_version + 1, updated_at = NOW() WHERE id = $1 AND deleted_at IS NULL",
             )
             .bind(id)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .map_err(db_error)?;
             if result.rows_affected() == 0 {
@@ -418,10 +612,31 @@ impl IamRepositoryPort for SqlxIamRepository {
             // Revoke every live refresh token of the deactivated user.
             sqlx::query("UPDATE refresh_tokens SET revoked_at = NOW() WHERE user_id = $1 AND revoked_at IS NULL")
                 .bind(id)
-                .execute(&self.pool)
+                .execute(&mut *tx)
                 .await
                 .map_err(db_error)?;
+            append_audit_tx(&mut tx, audit).await?;
+            tx.commit().await.map_err(db_error)?;
             Ok(())
+        })
+    }
+
+    fn session_state(&self, id: Uuid) -> BoxFuture<'_, Result<Option<SessionState>, IamError>> {
+        Box::pin(async move {
+            let row = sqlx::query(
+                "SELECT is_active, session_version FROM users WHERE id = $1 AND deleted_at IS NULL",
+            )
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(db_error)?;
+            row.map(|row| {
+                Ok(SessionState {
+                    is_active: row.try_get("is_active").map_err(db_error)?,
+                    session_version: row.try_get("session_version").map_err(db_error)?,
+                })
+            })
+            .transpose()
         })
     }
 
@@ -481,31 +696,37 @@ impl IamRepositoryPort for SqlxIamRepository {
         })
     }
 
-    fn create_role(&self, input: &UpsertRoleInput) -> BoxFuture<'_, Result<RoleRecord, IamError>> {
+    fn create_role(
+        &self,
+        id: Uuid,
+        input: &UpsertRoleInput,
+        audit: AuditEvent,
+    ) -> BoxFuture<'_, Result<RoleRecord, IamError>> {
         let input = input.clone();
         Box::pin(async move {
             let mut tx = self.pool.begin().await.map_err(db_error)?;
-            let row = sqlx::query(
-                "INSERT INTO roles (code, name, description, is_active) VALUES ($1, $2, $3, $4) RETURNING id",
+            sqlx::query(
+                "INSERT INTO roles (id, code, name, description, is_active) VALUES ($1, $2, $3, $4, $5)",
             )
+            .bind(id)
             .bind(input.code.trim())
             .bind(input.name.trim())
             .bind(&input.description)
             .bind(input.is_active)
-            .fetch_one(&mut *tx)
+            .execute(&mut *tx)
             .await
             .map_err(db_error)?;
-            let role_id: Uuid = row.try_get("id").map_err(db_error)?;
             for permission_id in &input.permission_ids {
                 sqlx::query("INSERT INTO role_permissions (role_id, permission_id) VALUES ($1, $2) ON CONFLICT DO NOTHING")
-                    .bind(role_id)
+                    .bind(id)
                     .bind(permission_id)
                     .execute(&mut *tx)
                     .await
                     .map_err(db_error)?;
             }
+            append_audit_tx(&mut tx, audit).await?;
             tx.commit().await.map_err(db_error)?;
-            self.find_role_by_id(role_id)
+            self.find_role_by_id(id)
                 .await?
                 .ok_or_else(|| IamError::Internal("created role could not be reloaded".to_string()))
         })
@@ -515,6 +736,7 @@ impl IamRepositoryPort for SqlxIamRepository {
         &self,
         id: Uuid,
         input: &UpsertRoleInput,
+        audit: AuditEvent,
     ) -> BoxFuture<'_, Result<RoleRecord, IamError>> {
         let input = input.clone();
         Box::pin(async move {
@@ -546,8 +768,8 @@ impl IamRepositoryPort for SqlxIamRepository {
                     .await
                     .map_err(db_error)?;
             }
-            // A role change invalidates the authorization snapshot in every
-            // affected session (Section 6.4 D).
+            // A role change invalidates the authorization snapshot and access
+            // tokens in every affected session (Section 6.4 D).
             sqlx::query(
                 "UPDATE refresh_tokens SET revoked_at = NOW() WHERE revoked_at IS NULL AND user_id IN (SELECT user_id FROM user_roles WHERE role_id = $1)",
             )
@@ -555,6 +777,14 @@ impl IamRepositoryPort for SqlxIamRepository {
             .execute(&mut *tx)
             .await
             .map_err(db_error)?;
+            sqlx::query(
+                "UPDATE users SET session_version = session_version + 1, updated_at = NOW() WHERE id IN (SELECT user_id FROM user_roles WHERE role_id = $1)",
+            )
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_error)?;
+            append_audit_tx(&mut tx, audit).await?;
             tx.commit().await.map_err(db_error)?;
             self.find_role_by_id(id)
                 .await?
@@ -562,13 +792,14 @@ impl IamRepositoryPort for SqlxIamRepository {
         })
     }
 
-    fn soft_delete_role(&self, id: Uuid) -> BoxFuture<'_, Result<(), IamError>> {
+    fn soft_delete_role(&self, id: Uuid, audit: AuditEvent) -> BoxFuture<'_, Result<(), IamError>> {
         Box::pin(async move {
+            let mut tx = self.pool.begin().await.map_err(db_error)?;
             let result = sqlx::query(
                 "UPDATE roles SET is_active = FALSE, deleted_at = NOW(), updated_at = NOW() WHERE id = $1 AND deleted_at IS NULL AND is_system = FALSE",
             )
             .bind(id)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .map_err(db_error)?;
             if result.rows_affected() == 0 {
@@ -580,9 +811,18 @@ impl IamRepositoryPort for SqlxIamRepository {
                 "UPDATE refresh_tokens SET revoked_at = NOW() WHERE revoked_at IS NULL AND user_id IN (SELECT user_id FROM user_roles WHERE role_id = $1)",
             )
             .bind(id)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .map_err(db_error)?;
+            sqlx::query(
+                "UPDATE users SET session_version = session_version + 1, updated_at = NOW() WHERE id IN (SELECT user_id FROM user_roles WHERE role_id = $1)",
+            )
+            .bind(id)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_error)?;
+            append_audit_tx(&mut tx, audit).await?;
+            tx.commit().await.map_err(db_error)?;
             Ok(())
         })
     }
@@ -657,14 +897,18 @@ impl IamRepositoryPort for SqlxIamRepository {
 
     fn create_approval_matrix(
         &self,
+        id: Uuid,
         input: &UpsertApprovalMatrixInput,
         created_by: Option<Uuid>,
+        audit: AuditEvent,
     ) -> BoxFuture<'_, Result<ApprovalMatrixRecord, IamError>> {
         let input = input.clone();
         Box::pin(async move {
+            let mut tx = self.pool.begin().await.map_err(db_error)?;
             let row = sqlx::query(
-                "INSERT INTO approval_matrices (document_type, maker_role_codes, checker_role_codes, requires_apj, requires_mfa, description, is_active, created_by) VALUES ($1, $2, $3, $4, $5, $6, $7, $8) RETURNING id, document_type, maker_role_codes, checker_role_codes, requires_apj, requires_mfa, description, is_active",
+                "INSERT INTO approval_matrices (id, document_type, maker_role_codes, checker_role_codes, requires_apj, requires_mfa, description, is_active, created_by) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id, document_type, maker_role_codes, checker_role_codes, requires_apj, requires_mfa, description, is_active",
             )
+            .bind(id)
             .bind(input.document_type.trim())
             .bind(&input.maker_role_codes)
             .bind(&input.checker_role_codes)
@@ -673,10 +917,13 @@ impl IamRepositoryPort for SqlxIamRepository {
             .bind(&input.description)
             .bind(input.is_active)
             .bind(created_by)
-            .fetch_one(&self.pool)
+            .fetch_one(&mut *tx)
             .await
             .map_err(db_error)?;
-            row_to_matrix(&row)
+            let matrix = row_to_matrix(&row)?;
+            append_audit_tx(&mut tx, audit).await?;
+            tx.commit().await.map_err(db_error)?;
+            Ok(matrix)
         })
     }
 
@@ -684,9 +931,11 @@ impl IamRepositoryPort for SqlxIamRepository {
         &self,
         id: Uuid,
         input: &UpsertApprovalMatrixInput,
+        audit: AuditEvent,
     ) -> BoxFuture<'_, Result<ApprovalMatrixRecord, IamError>> {
         let input = input.clone();
         Box::pin(async move {
+            let mut tx = self.pool.begin().await.map_err(db_error)?;
             let row = sqlx::query(
                 "UPDATE approval_matrices SET document_type = $2, maker_role_codes = $3, checker_role_codes = $4, requires_apj = $5, requires_mfa = $6, description = $7, is_active = $8, updated_at = NOW() WHERE id = $1 AND deleted_at IS NULL RETURNING id, document_type, maker_role_codes, checker_role_codes, requires_apj, requires_mfa, description, is_active",
             )
@@ -698,26 +947,36 @@ impl IamRepositoryPort for SqlxIamRepository {
             .bind(input.requires_mfa)
             .bind(&input.description)
             .bind(input.is_active)
-            .fetch_optional(&self.pool)
+            .fetch_optional(&mut *tx)
             .await
             .map_err(db_error)?
             .ok_or_else(|| IamError::NotFound("approval matrix not found".to_string()))?;
-            row_to_matrix(&row)
+            let matrix = row_to_matrix(&row)?;
+            append_audit_tx(&mut tx, audit).await?;
+            tx.commit().await.map_err(db_error)?;
+            Ok(matrix)
         })
     }
 
-    fn soft_delete_approval_matrix(&self, id: Uuid) -> BoxFuture<'_, Result<(), IamError>> {
+    fn soft_delete_approval_matrix(
+        &self,
+        id: Uuid,
+        audit: AuditEvent,
+    ) -> BoxFuture<'_, Result<(), IamError>> {
         Box::pin(async move {
+            let mut tx = self.pool.begin().await.map_err(db_error)?;
             let result = sqlx::query(
                 "UPDATE approval_matrices SET is_active = FALSE, deleted_at = NOW(), updated_at = NOW() WHERE id = $1 AND deleted_at IS NULL",
             )
             .bind(id)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .map_err(db_error)?;
             if result.rows_affected() == 0 {
                 return Err(IamError::NotFound("approval matrix not found".to_string()));
             }
+            append_audit_tx(&mut tx, audit).await?;
+            tx.commit().await.map_err(db_error)?;
             Ok(())
         })
     }
@@ -728,16 +987,18 @@ impl IamRepositoryPort for SqlxIamRepository {
         family_id: Uuid,
         token_hash: &str,
         expires_at: DateTime<Utc>,
+        mfa_verified: bool,
     ) -> BoxFuture<'_, Result<Uuid, IamError>> {
         let token_hash = token_hash.to_string();
         Box::pin(async move {
             let row = sqlx::query(
-                "INSERT INTO refresh_tokens (user_id, family_id, token_hash, expires_at) VALUES ($1, $2, $3, $4) RETURNING id",
+                "INSERT INTO refresh_tokens (user_id, family_id, token_hash, expires_at, mfa_verified) VALUES ($1, $2, $3, $4, $5) RETURNING id",
             )
             .bind(user_id)
             .bind(family_id)
             .bind(&token_hash)
             .bind(expires_at)
+            .bind(mfa_verified)
             .fetch_one(&self.pool)
             .await
             .map_err(db_error)?;
@@ -752,7 +1013,7 @@ impl IamRepositoryPort for SqlxIamRepository {
         let token_hash = token_hash.to_string();
         Box::pin(async move {
             let row = sqlx::query(
-                "SELECT id, user_id, family_id, token_hash, expires_at, revoked_at, replaced_by_id FROM refresh_tokens WHERE token_hash = $1",
+                "SELECT id, user_id, family_id, token_hash, expires_at, revoked_at, replaced_by_id, mfa_verified FROM refresh_tokens WHERE token_hash = $1",
             )
             .bind(&token_hash)
             .fetch_optional(&self.pool)
@@ -768,27 +1029,82 @@ impl IamRepositoryPort for SqlxIamRepository {
                         expires_at: row.try_get("expires_at").map_err(db_error)?,
                         revoked_at: row.try_get("revoked_at").map_err(db_error)?,
                         replaced_by_id: row.try_get("replaced_by_id").map_err(db_error)?,
+                        mfa_verified: row.try_get("mfa_verified").map_err(db_error)?,
                     })
                 })
                 .transpose()
         })
     }
 
-    fn revoke_refresh_token(
+    fn rotate_refresh_token(
         &self,
-        id: Uuid,
-        replaced_by_id: Option<Uuid>,
-    ) -> BoxFuture<'_, Result<(), IamError>> {
+        old_token_hash: &str,
+        new_token_hash: &str,
+        new_expires_at: DateTime<Utc>,
+    ) -> BoxFuture<'_, Result<RefreshRotation, IamError>> {
+        let old_token_hash = old_token_hash.to_string();
+        let new_token_hash = new_token_hash.to_string();
         Box::pin(async move {
-            sqlx::query(
-                "UPDATE refresh_tokens SET revoked_at = NOW(), replaced_by_id = COALESCE($2, replaced_by_id) WHERE id = $1 AND revoked_at IS NULL",
+            let mut tx = self.pool.begin().await.map_err(db_error)?;
+            let row = sqlx::query(
+                "SELECT id, user_id, family_id, expires_at, revoked_at, mfa_verified FROM refresh_tokens WHERE token_hash = $1 FOR UPDATE",
             )
-            .bind(id)
-            .bind(replaced_by_id)
-            .execute(&self.pool)
+            .bind(&old_token_hash)
+            .fetch_optional(&mut *tx)
             .await
             .map_err(db_error)?;
-            Ok(())
+            let Some(row) = row else {
+                tx.rollback().await.map_err(db_error)?;
+                return Ok(RefreshRotation::Invalid);
+            };
+            let id: Uuid = row.try_get("id").map_err(db_error)?;
+            let user_id: Uuid = row.try_get("user_id").map_err(db_error)?;
+            let family_id: Uuid = row.try_get("family_id").map_err(db_error)?;
+            let expires_at: DateTime<Utc> = row.try_get("expires_at").map_err(db_error)?;
+            let revoked_at: Option<DateTime<Utc>> = row.try_get("revoked_at").map_err(db_error)?;
+            let mfa_verified: bool = row.try_get("mfa_verified").map_err(db_error)?;
+            if revoked_at.is_some() {
+                sqlx::query(
+                    "UPDATE refresh_tokens SET revoked_at = NOW() WHERE family_id = $1 AND revoked_at IS NULL",
+                )
+                .bind(family_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(db_error)?;
+                tx.commit().await.map_err(db_error)?;
+                return Ok(RefreshRotation::Reused { user_id, family_id });
+            }
+            if expires_at <= Utc::now() {
+                tx.rollback().await.map_err(db_error)?;
+                return Ok(RefreshRotation::Invalid);
+            }
+            let new_id = Uuid::new_v4();
+            sqlx::query(
+                "INSERT INTO refresh_tokens (id, user_id, family_id, token_hash, expires_at, mfa_verified) VALUES ($1, $2, $3, $4, $5, $6)",
+            )
+            .bind(new_id)
+            .bind(user_id)
+            .bind(family_id)
+            .bind(&new_token_hash)
+            .bind(new_expires_at)
+            .bind(mfa_verified)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_error)?;
+            sqlx::query(
+                "UPDATE refresh_tokens SET revoked_at = NOW(), replaced_by_id = $2 WHERE id = $1",
+            )
+            .bind(id)
+            .bind(new_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_error)?;
+            tx.commit().await.map_err(db_error)?;
+            Ok(RefreshRotation::Rotated {
+                user_id,
+                family_id,
+                mfa_verified,
+            })
         })
     }
 
@@ -830,9 +1146,11 @@ impl IamRepositoryPort for SqlxIamRepository {
         user_id: Uuid,
         secret: &str,
         is_enabled: bool,
+        audit: AuditEvent,
     ) -> BoxFuture<'_, Result<(), IamError>> {
         let secret = secret.to_string();
         Box::pin(async move {
+            let mut tx = self.pool.begin().await.map_err(db_error)?;
             sqlx::query(
                 r#"INSERT INTO user_mfa (user_id, secret, is_enabled, confirmed_at)
                    VALUES ($1, $2, $3, CASE WHEN $3 THEN NOW() ELSE NULL END)
@@ -844,6 +1162,62 @@ impl IamRepositoryPort for SqlxIamRepository {
             .bind(user_id)
             .bind(&secret)
             .bind(is_enabled)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_error)?;
+            append_audit_tx(&mut tx, audit).await?;
+            tx.commit().await.map_err(db_error)?;
+            Ok(())
+        })
+    }
+
+    fn delete_mfa(&self, user_id: Uuid, audit: AuditEvent) -> BoxFuture<'_, Result<(), IamError>> {
+        Box::pin(async move {
+            let mut tx = self.pool.begin().await.map_err(db_error)?;
+            sqlx::query("DELETE FROM user_mfa WHERE user_id = $1")
+                .bind(user_id)
+                .execute(&mut *tx)
+                .await
+                .map_err(db_error)?;
+            sqlx::query(
+                "UPDATE users SET session_version = session_version + 1, updated_at = NOW() WHERE id = $1",
+            )
+            .bind(user_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_error)?;
+            sqlx::query(
+                "UPDATE refresh_tokens SET revoked_at = NOW() WHERE user_id = $1 AND revoked_at IS NULL",
+            )
+            .bind(user_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(db_error)?;
+            append_audit_tx(&mut tx, audit).await?;
+            tx.commit().await.map_err(db_error)?;
+            Ok(())
+        })
+    }
+
+    fn create_mfa_challenge(
+        &self,
+        jti: Uuid,
+        user_id: Uuid,
+        expires_at: DateTime<Utc>,
+    ) -> BoxFuture<'_, Result<(), IamError>> {
+        Box::pin(async move {
+            sqlx::query(
+                "DELETE FROM mfa_challenges WHERE expires_at < NOW() - INTERVAL '1 day' OR used_at < NOW() - INTERVAL '1 day'",
+            )
+            .execute(&self.pool)
+            .await
+            .map_err(db_error)?;
+            sqlx::query(
+                "INSERT INTO mfa_challenges (jti, user_id, expires_at) VALUES ($1, $2, $3)",
+            )
+            .bind(jti)
+            .bind(user_id)
+            .bind(expires_at)
             .execute(&self.pool)
             .await
             .map_err(db_error)?;
@@ -851,92 +1225,42 @@ impl IamRepositoryPort for SqlxIamRepository {
         })
     }
 
-    fn append_audit(
+    fn consume_mfa_challenge(
         &self,
-        event: AuditEvent<'_>,
-    ) -> BoxFuture<'_, Result<AuditEntryRecord, IamError>> {
-        let AuditEvent {
-            request_id,
-            actor,
-            action,
-            entity_type,
-            entity_id,
-            before_value,
-            after_value,
-            reason,
-        } = event;
-        let (actor_id, actor_username, actor_roles) = match actor {
-            Some(user) => (
-                Some(user.id),
-                Some(user.username.clone()),
-                user.roles.clone(),
-            ),
-            None => (None, None, Vec::new()),
-        };
-        let action = action.to_string();
+        jti: Uuid,
+        user_id: Uuid,
+    ) -> BoxFuture<'_, Result<bool, IamError>> {
+        Box::pin(async move {
+            let result = sqlx::query(
+                "UPDATE mfa_challenges SET used_at = NOW() WHERE jti = $1 AND user_id = $2 AND used_at IS NULL AND expires_at > NOW()",
+            )
+            .bind(jti)
+            .bind(user_id)
+            .execute(&self.pool)
+            .await
+            .map_err(db_error)?;
+            Ok(result.rows_affected() == 1)
+        })
+    }
+
+    fn consume_totp_step(&self, user_id: Uuid, step: i64) -> BoxFuture<'_, Result<bool, IamError>> {
+        Box::pin(async move {
+            let row = sqlx::query(
+                "UPDATE user_mfa SET last_totp_step = $2 WHERE user_id = $1 AND last_totp_step < $2 RETURNING user_id",
+            )
+            .bind(user_id)
+            .bind(step)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(db_error)?;
+            Ok(row.is_some())
+        })
+    }
+
+    fn append_audit(&self, event: AuditEvent) -> BoxFuture<'_, Result<AuditEntryRecord, IamError>> {
         Box::pin(async move {
             let mut tx = self.pool.begin().await.map_err(db_error)?;
-            // Serialize chain appends so prev_hash/sequence never race.
-            sqlx::query("SELECT pg_advisory_xact_lock($1)")
-                .bind(AUDIT_CHAIN_LOCK_KEY)
-                .execute(&mut *tx)
-                .await
-                .map_err(db_error)?;
-            let last = sqlx::query(
-                "SELECT sequence_no, entry_hash FROM audit_logs ORDER BY sequence_no DESC LIMIT 1",
-            )
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(db_error)?;
-            let (sequence_no, prev_hash) = match &last {
-                Some(row) => {
-                    let seq: i64 = row.try_get("sequence_no").map_err(db_error)?;
-                    let hash: String = row.try_get("entry_hash").map_err(db_error)?;
-                    (seq + 1, hash)
-                }
-                None => (1, super::domain::GENESIS_HASH.to_string()),
-            };
-            let created_at = Utc::now();
-            let created_at = DateTime::<Utc>::from_timestamp_micros(created_at.timestamp_micros())
-                .unwrap_or(created_at);
-            let mut entry = AuditEntryRecord {
-                sequence_no,
-                request_id: request_id.clone(),
-                actor_user_id: actor_id,
-                actor_username: actor_username.clone(),
-                actor_roles: actor_roles.clone(),
-                action: action.clone(),
-                entity_type: entity_type.clone(),
-                entity_id: entity_id.clone(),
-                before_value: before_value.clone(),
-                after_value: after_value.clone(),
-                reason: reason.clone(),
-                prev_hash: prev_hash.clone(),
-                entry_hash: String::new(),
-                created_at,
-            };
-            entry.entry_hash = compute_entry_hash(&prev_hash, &canonical_audit_payload(&entry));
-            sqlx::query(
-                r#"INSERT INTO audit_logs (sequence_no, request_id, actor_user_id, actor_username, actor_roles, action, entity_type, entity_id, before_value, after_value, reason, prev_hash, entry_hash, created_at)
-                   VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)"#,
-            )
-            .bind(sequence_no)
-            .bind(&request_id)
-            .bind(actor_id)
-            .bind(&actor_username)
-            .bind(&actor_roles)
-            .bind(&action)
-            .bind(&entity_type)
-            .bind(&entity_id)
-            .bind(&before_value)
-            .bind(&after_value)
-            .bind(&reason)
-            .bind(&prev_hash)
-            .bind(&entry.entry_hash)
-            .bind(created_at)
-            .execute(&mut *tx)
-            .await
-            .map_err(db_error)?;
+            let entry = append_audit_tx(&mut tx, event).await?;
             tx.commit().await.map_err(db_error)?;
             Ok(entry)
         })
@@ -946,21 +1270,49 @@ impl IamRepositoryPort for SqlxIamRepository {
         &self,
         page: u64,
         per_page: u64,
+        branch_filter: Option<Vec<Uuid>>,
+        own_user_id: Uuid,
     ) -> BoxFuture<'_, Result<(Vec<AuditEntryRecord>, u64), IamError>> {
         Box::pin(async move {
             let offset = (page.saturating_sub(1) * per_page) as i64;
-            let rows = sqlx::query(
-                "SELECT sequence_no, request_id, actor_user_id, actor_username, actor_roles, action, entity_type, entity_id, before_value, after_value, reason, prev_hash, entry_hash, created_at FROM audit_logs ORDER BY sequence_no DESC LIMIT $1 OFFSET $2",
-            )
-            .bind(per_page as i64)
-            .bind(offset)
-            .fetch_all(&self.pool)
-            .await
-            .map_err(db_error)?;
-            let total_row = sqlx::query("SELECT COUNT(*) AS total FROM audit_logs")
-                .fetch_one(&self.pool)
-                .await
-                .map_err(db_error)?;
+            let (rows, total_row) = match &branch_filter {
+                Some(branches) => {
+                    let rows = sqlx::query(
+                        "SELECT sequence_no, request_id, actor_user_id, actor_username, actor_roles, action, entity_type, entity_id, branch_id, before_value, after_value, reason, prev_hash, entry_hash, created_at FROM audit_logs WHERE (actor_user_id = $3 OR branch_id = ANY($1)) ORDER BY sequence_no DESC LIMIT $2 OFFSET $4",
+                    )
+                    .bind(branches)
+                    .bind(per_page as i64)
+                    .bind(own_user_id)
+                    .bind(offset)
+                    .fetch_all(&self.pool)
+                    .await
+                    .map_err(db_error)?;
+                    let total_row = sqlx::query(
+                        "SELECT COUNT(*) AS total FROM audit_logs WHERE (actor_user_id = $2 OR branch_id = ANY($1))",
+                    )
+                    .bind(branches)
+                    .bind(own_user_id)
+                    .fetch_one(&self.pool)
+                    .await
+                    .map_err(db_error)?;
+                    (rows, total_row)
+                }
+                None => {
+                    let rows = sqlx::query(
+                        "SELECT sequence_no, request_id, actor_user_id, actor_username, actor_roles, action, entity_type, entity_id, branch_id, before_value, after_value, reason, prev_hash, entry_hash, created_at FROM audit_logs ORDER BY sequence_no DESC LIMIT $1 OFFSET $2",
+                    )
+                    .bind(per_page as i64)
+                    .bind(offset)
+                    .fetch_all(&self.pool)
+                    .await
+                    .map_err(db_error)?;
+                    let total_row = sqlx::query("SELECT COUNT(*) AS total FROM audit_logs")
+                        .fetch_one(&self.pool)
+                        .await
+                        .map_err(db_error)?;
+                    (rows, total_row)
+                }
+            };
             let total: i64 = total_row.try_get("total").map_err(db_error)?;
             let entries = rows
                 .iter()
@@ -973,7 +1325,7 @@ impl IamRepositoryPort for SqlxIamRepository {
     fn list_audit_chain(&self) -> BoxFuture<'_, Result<Vec<AuditEntryRecord>, IamError>> {
         Box::pin(async move {
             let rows = sqlx::query(
-                "SELECT sequence_no, request_id, actor_user_id, actor_username, actor_roles, action, entity_type, entity_id, before_value, after_value, reason, prev_hash, entry_hash, created_at FROM audit_logs ORDER BY sequence_no ASC",
+                "SELECT sequence_no, request_id, actor_user_id, actor_username, actor_roles, action, entity_type, entity_id, branch_id, before_value, after_value, reason, prev_hash, entry_hash, created_at FROM audit_logs ORDER BY sequence_no ASC",
             )
             .fetch_all(&self.pool)
             .await
@@ -987,7 +1339,7 @@ impl IamRepositoryPort for SqlxIamRepository {
     ) -> BoxFuture<'_, Result<Option<AuditCheckpointRecord>, IamError>> {
         Box::pin(async move {
             let row = sqlx::query(
-                "SELECT from_sequence, to_sequence, checkpoint_hash, entry_count FROM audit_checkpoints ORDER BY to_sequence DESC, created_at DESC LIMIT 1",
+                "SELECT from_sequence, to_sequence, checkpoint_hash, entry_count, signature FROM audit_checkpoints ORDER BY to_sequence DESC, created_at DESC LIMIT 1",
             )
             .fetch_optional(&self.pool)
             .await
@@ -998,6 +1350,7 @@ impl IamRepositoryPort for SqlxIamRepository {
                     to_sequence: row.try_get("to_sequence").map_err(db_error)?,
                     checkpoint_hash: row.try_get("checkpoint_hash").map_err(db_error)?,
                     entry_count: row.try_get("entry_count").map_err(db_error)?,
+                    signature: row.try_get("signature").map_err(db_error)?,
                 })
             })
             .transpose()
@@ -1010,17 +1363,20 @@ impl IamRepositoryPort for SqlxIamRepository {
         to_sequence: i64,
         checkpoint_hash: &str,
         entry_count: i64,
+        signature: &str,
         created_by: Option<Uuid>,
     ) -> BoxFuture<'_, Result<(), IamError>> {
         let checkpoint_hash = checkpoint_hash.to_string();
+        let signature = signature.to_string();
         Box::pin(async move {
             sqlx::query(
-                "INSERT INTO audit_checkpoints (from_sequence, to_sequence, checkpoint_hash, entry_count, created_by) VALUES ($1, $2, $3, $4, $5)",
+                "INSERT INTO audit_checkpoints (from_sequence, to_sequence, checkpoint_hash, entry_count, signature, created_by) VALUES ($1, $2, $3, $4, $5, $6)",
             )
             .bind(from_sequence)
             .bind(to_sequence)
             .bind(&checkpoint_hash)
             .bind(entry_count)
+            .bind(&signature)
             .bind(created_by)
             .execute(&self.pool)
             .await
@@ -1058,7 +1414,7 @@ impl IamRepositoryPort for SqlxIamRepository {
                 return Ok(IdempotencyBegin::Started(id));
             }
             let existing = sqlx::query(
-                "SELECT id, payload_hash, status, response_status, response_body FROM idempotency_records WHERE user_id = $1 AND operation = $2 AND idempotency_key = $3",
+                "SELECT id, payload_hash, status, response_status, response_body, locked_until FROM idempotency_records WHERE user_id = $1 AND operation = $2 AND idempotency_key = $3",
             )
             .bind(user_id)
             .bind(&operation)
@@ -1073,14 +1429,27 @@ impl IamRepositoryPort for SqlxIamRepository {
                 response_status: existing.try_get("response_status").map_err(db_error)?,
                 response_body: existing.try_get("response_body").map_err(db_error)?,
             };
+            let locked_until: DateTime<Utc> = existing.try_get("locked_until").map_err(db_error)?;
             if record.payload_hash != payload_hash {
                 return Ok(IdempotencyBegin::Conflict);
             }
             if record.status == "completed" {
                 return Ok(IdempotencyBegin::Replay(record));
             }
-            // Same key and payload but still in progress (or failed): treat as
-            // a conflict so the caller does not run the operation twice.
+            let lease_expired = record.status == "failed" || locked_until <= Utc::now();
+            if lease_expired {
+                let taken = sqlx::query(
+                    "UPDATE idempotency_records SET status = 'in_progress', locked_until = NOW() + INTERVAL '2 minutes', response_status = NULL, response_body = NULL, updated_at = NOW() WHERE id = $1 AND status <> 'completed' AND (status = 'failed' OR locked_until <= NOW()) RETURNING id",
+                )
+                .bind(record.id)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(db_error)?;
+                if taken.is_some() {
+                    return Ok(IdempotencyBegin::Started(record.id));
+                }
+            }
+            // Same payload but another request still holds the lease.
             Ok(IdempotencyBegin::Conflict)
         })
     }
@@ -1142,6 +1511,7 @@ fn row_to_audit(row: &sqlx::postgres::PgRow) -> Result<AuditEntryRecord, IamErro
         action: row.try_get("action").map_err(db_error)?,
         entity_type: row.try_get("entity_type").map_err(db_error)?,
         entity_id: row.try_get("entity_id").map_err(db_error)?,
+        branch_id: row.try_get("branch_id").map_err(db_error)?,
         before_value: row.try_get("before_value").map_err(db_error)?,
         after_value: row.try_get("after_value").map_err(db_error)?,
         reason: row.try_get("reason").map_err(db_error)?,
@@ -1180,8 +1550,17 @@ pub async fn seed_super_admin(
     use super::application::PasswordHasherPort as _;
     let password_hash = hasher.hash_password(password)?;
     let email = email.unwrap_or("superadmin@example.com");
+    let user_id = Uuid::new_v4();
+    let event = AuditEvent::new(None, "users.seed", None)
+        .entity("users", user_id.to_string())
+        .after(serde_json::json!({
+            "username": username.trim(),
+            "email": email.trim(),
+            "roles": ["super_admin"],
+        }));
     repository
         .create_user(
+            user_id,
             &CreateUserInput {
                 username: username.trim().to_string(),
                 email: email.trim().to_string(),
@@ -1193,6 +1572,7 @@ pub async fn seed_super_admin(
             },
             &password_hash,
             None,
+            event,
         )
         .await?;
     Ok(true)

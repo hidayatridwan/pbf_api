@@ -1,6 +1,6 @@
 # PLAN — Sistem ERP Pedagang Besar Farmasi (PBF) Distributor
 
-> Backend/API saja. Stack: Rust + PostgreSQL. Status: **Baseline Revisi Final (Pasca-Review Putaran 2) — Seluruh temuan P0-1..P0-6 dan P1 telah ditutup. S0.1–S0.3 selesai (S0.3 menunggu review); S0.4 dst mengikuti gerbang Bagian 15.4.**
+> Backend/API saja. Stack: Rust + PostgreSQL. Status: **Baseline Revisi Final (Pasca-Review Putaran 2) — Seluruh temuan P0-1..P0-6 dan P1 telah ditutup. S0.1–S0.3 selesai; S0.3.1 security hardening selesai menunggu review; S0.4 dst mengikuti gerbang Bagian 15.4.**
 > Dokumen ini adalah sumber kebenaran perencanaan. Implementasi mengikuti urutan slice di dokumen ini.
 > Prinsip pembuktian: sistem tidak hanya mencatat transaksi; setiap transaksi harus dapat dibuktikan dilakukan oleh pihak berwenang, berdasarkan dokumen yang benar, terhadap produk dan batch yang memang boleh didistribusikan.
 
@@ -866,6 +866,7 @@ Gunakan daftar ini sebagai checklist pengerjaan. Centang hanya bila Definition o
 - [x] S0.1 Bootstrap proyek, struktur modul (termasuk `quality`), Docker Compose, health check (`GET /health` & `GET /api/v1/health`)
 - [x] S0.2 Kerangka API, kontrak layering Hexagonal/Clean, format error, OpenAPI/Swagger non-prod
 - [x] S0.3 IAM & Security: user/role/permission/scope, Argon2id, JWT + refresh token hash/rotation/reuse detection, MFA peran risiko tinggi, matriks maker-checker, `idempotency_records`, `audit_logs` berantai hash (`prev_hash`, `entry_hash`) + `audit_checkpoints` & pemisahan role DB, seed super admin
+- [x] S0.3.1 Security hardening korektif: scope di application service, role grant matrix, audit atomik, session revocation, refresh rotation atomik, MFA terenkripsi/one-time, maker role, role aktif, audit scope cabang, idempotency HMAC/lease, runtime-migrator DB roles, signed checkpoint, integration test negatif
 - [ ] S0.4 Master organisasi, `business_activities`, izin fasilitas (`facility_licenses`), sertifikat CDOB (`cdob_certificates`), penugasan APJ (`apj_assignments`), gudang, lokasi penyimpanan, penomoran dokumen aman-konkurensi
 
 ### Fase 1 — Master Data Farmasi
@@ -1040,9 +1041,10 @@ Seluruh temuan review Putaran 1 dan Putaran 2 (6 P0 + 8 P1) telah diselesaikan d
 |---|---|---|
 | **S0.1 Bootstrap proyek** | ✅ **Selesai** | Inisialisasi Cargo, konfigurasi, struktur folder Bagian 6.2, PostgreSQL Docker Compose, SQLx pool, `.env.example`, dan health check |
 | **S0.2 Kerangka API** | ✅ **Selesai (direview)** | Router Axum, kontrak port/adapter Bagian 6.4 A (domain tanpa dependensi SQLx/Axum), middleware request-id/logging/error handler, format response & error Bagian 9.1, OpenAPI + Swagger UI non-prod |
-| **S0.3 IAM & Security** | ✅ **Selesai (menunggu review)** | Refresh token hash/rotation/reuse detection, MFA peran risiko tinggi, `approval_matrices`, `idempotency_records`, rate limit auth, dan `audit_logs` berantai hash (`prev_hash`, `entry_hash`) + `audit_checkpoints`; grant/revoke role DB didokumentasikan untuk deployment |
-| **S0.4 & Fase 1 (S1.1–S1.3)** | 🟡 **HOLD** — Tunggu S0.3 direview | Skema migrasi wajib memuat `companies`, `branches`, `business_activities`, `facility_licenses`, `cdob_certificates`, `apj_assignments`, `product_regulatory_profiles`, base UOM + presisi, `supplier_licenses`, dan `customer_licenses` |
-| **Fase 2–4 (S2.0–S4.4)** | 🟡 **HOLD** — Tunggu Fase 1 direview | Wajib mengikuti urutan bebas-siklus `S2.0 → S2.0b (QMS Core) → S2.2 → S3.1 (Opening Inventory) → S3.4 (Cold-Chain Lokasi×Waktu) → S4.0 (SP ber-kuota & Minimal AR) → S4.1 → S4.2 (Revalidasi Dispatch) → S4.3` |
+| **S0.3 IAM & Security** | ✅ **Selesai** | Refresh token hash/rotation/reuse detection, MFA peran risiko tinggi, `approval_matrices`, `idempotency_records`, rate limit auth, dan `audit_logs` berantai hash (`prev_hash`, `entry_hash`) + `audit_checkpoints` |
+| **S0.3.1 Security Hardening (korektif review)** | 🟡 **Selesai — menunggu review** | Scope cabang/gudang di service, role grant matrix, audit atomik dengan mutasi, sesi `session_version`, refresh rotation atomik, MFA secret terenkripsi + challenge one-time, maker role, role aktif, audit scope cabang, idempotency HMAC + lease, DB role runtime/migrator, signed checkpoint, uji integrasi negatif |
+| **S0.4 & Fase 1 (S1.1–S1.3)** | 🟡 **HOLD** — Tunggu S0.3.1 direview | Skema migrasi wajib memuat `companies`, `branches`, `business_activities`, `facility_licenses`, `cdob_certificates`, `apj_assignments`, `product_regulatory_profiles`, base UOM + presisi, `supplier_licenses`, dan `customer_licenses` |
+| **Fase 2–4 (S2.0–S4.4)** | 🟡 **HOLD** — Tunggu Fase 1 direview | Wajib mengikuti urutan bebas-siklus `S2.0 → S2.0b (QMS Core) → S2.1 (PO) → S2.2 → S3.1 (Opening Inventory) → S3.4 (Cold-Chain Lokasi×Waktu) → S4.0 (SP ber-kuota & Minimal AR) → S4.1 → S4.2 (Revalidasi Dispatch) → S4.3` |
 | **Fase 5 (S5.0–S5.2)** | 🟡 **HOLD** — Tunggu Fase 4 & verifikasi regulasi primer | Membangun QMS Extended (`S5.0`), buku stok khusus (`S5.1`), dan memverifikasi teks primer PerBPOM 20/2025 + PerBPOM 16/2026 & template e-Report PBF/SIPNAP terbaru sebelum `S5.2` |
 | **Fase 6 (S6.1–S6.3)** | 🔴 **HOLD** — Tunggu Rilis 1 & keputusan costing D21 | Pemilik produk wajib mengunci pilihan Moving Average atau FIFO pada D21 serta memverifikasi template XML Coretax terbaru sebelum `S6.3` |
 
@@ -1204,4 +1206,4 @@ Satu baris per detail faktur dengan kolom: `sales_invoice_number, tax_invoice_nu
 
 ---
 
-*Dokumen ini telah menyelesaikan revisi final Putaran 2 (seluruh temuan P0-1..P0-6 dan P1 ditutup). Sesuai Bagian 15.4 dan Q10, slice S0.1 berstatus GO; slice S0.2 dan seterusnya mengikuti gerbang review pada Bagian 15.4.*
+*Dokumen ini telah menyelesaikan revisi final Putaran 2 (seluruh temuan P0-1..P0-6 dan P1 ditutup). Sesuai Bagian 15.4, S0.1–S0.3 dan slice korektif S0.3.1 telah selesai dan menunggu review; S0.4 dan fase berikutnya mengikuti gerbang review pada Bagian 15.4.*

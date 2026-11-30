@@ -11,9 +11,9 @@ use utoipa::openapi::security::{HttpAuthScheme, HttpBuilder, SecurityScheme};
 use crate::error::{ErrorBody, ErrorDetail, ErrorEnvelope};
 use crate::modules::iam::handler::{
     ApprovalCheckRequest, ApprovalCheckResponse, ApprovalMatrixResponse, AuditLogResponse,
-    AuthTokenResponse, CreateUserRequest, LoginRequest, MfaEnableRequest, MfaRequiredResponse,
-    MfaSetupResponse, MfaVerifyRequest, PermissionResponse, RefreshRequest, RoleResponse,
-    UpdateUserRequest, UpsertApprovalMatrixRequest, UpsertRoleRequest, UserResponse,
+    AuthTokenResponse, CreateUserRequest, LoginRequest, MfaDisableRequest, MfaEnableRequest,
+    MfaRequiredResponse, MfaSetupResponse, MfaVerifyRequest, PermissionResponse, RefreshRequest,
+    RoleResponse, UpdateUserRequest, UpsertApprovalMatrixRequest, UpsertRoleRequest, UserResponse,
     VerifyChainResponse,
 };
 use crate::modules::system::handler::HealthStatus;
@@ -52,6 +52,7 @@ impl utoipa::Modify for SecurityAddon {
         crate::modules::iam::handler::mfa_verify_handler,
         crate::modules::iam::handler::mfa_setup_handler,
         crate::modules::iam::handler::mfa_enable_handler,
+        crate::modules::iam::handler::mfa_disable_handler,
         crate::modules::iam::handler::refresh_handler,
         crate::modules::iam::handler::logout_handler,
         crate::modules::iam::handler::me_handler,
@@ -86,6 +87,7 @@ impl utoipa::Modify for SecurityAddon {
         LoginRequest,
         MfaVerifyRequest,
         MfaEnableRequest,
+        MfaDisableRequest,
         RefreshRequest,
         AuthTokenResponse,
         MfaRequiredResponse,

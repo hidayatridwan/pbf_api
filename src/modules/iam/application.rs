@@ -17,7 +17,8 @@ use crate::config::AuthConfig;
 use super::domain::{
     AccessTokenClaims, ApprovalMatrixRecord, AuditCheckpointRecord, AuditEntryRecord,
     MakerCheckerDecision, PermissionRecord, RefreshTokenRecord, RoleRecord, UserAggregate,
-    evaluate_maker_checker, requires_mfa, sha256_hex, validate_password, verify_totp,
+    evaluate_maker_checker, is_protected_role, permission_granted, role_may_be_granted, sha256_hex,
+    validate_password, verify_totp, verify_totp_step,
 };
 use super::rate_limit::AuthRateLimiter;
 
@@ -50,18 +51,73 @@ impl IamError {
 
 /// One audit entry to append to the hash chain.
 ///
-/// Grouped into a struct so the repository port keeps a readable signature and
-/// future fields do not ripple through every call site (Section 6.4 A).
+/// Actor data is snapshotted so the event can cross the repository port and
+/// be written in the same database transaction as the business mutation.
 #[derive(Debug, Clone)]
-pub struct AuditEvent<'a> {
+pub struct AuditEvent {
     pub request_id: Option<String>,
-    pub actor: Option<&'a UserAggregate>,
-    pub action: &'a str,
+    pub actor_user_id: Option<Uuid>,
+    pub actor_username: Option<String>,
+    pub actor_roles: Vec<String>,
+    pub action: String,
     pub entity_type: Option<String>,
     pub entity_id: Option<String>,
+    pub branch_id: Option<Uuid>,
     pub before_value: Option<Value>,
     pub after_value: Option<Value>,
     pub reason: Option<String>,
+}
+
+impl AuditEvent {
+    pub fn new(actor: Option<&UserAggregate>, action: &str, request_id: Option<&str>) -> Self {
+        let (actor_user_id, actor_username, actor_roles) = match actor {
+            Some(user) => (
+                Some(user.id),
+                Some(user.username.clone()),
+                user.roles.clone(),
+            ),
+            None => (None, None, Vec::new()),
+        };
+        Self {
+            request_id: request_id.map(str::to_string),
+            actor_user_id,
+            actor_username,
+            actor_roles,
+            action: action.to_string(),
+            entity_type: None,
+            entity_id: None,
+            branch_id: None,
+            before_value: None,
+            after_value: None,
+            reason: None,
+        }
+    }
+
+    pub fn entity(mut self, entity_type: &str, entity_id: impl Into<String>) -> Self {
+        self.entity_type = Some(entity_type.to_string());
+        self.entity_id = Some(entity_id.into());
+        self
+    }
+
+    pub fn branch(mut self, branch_id: Option<Uuid>) -> Self {
+        self.branch_id = branch_id;
+        self
+    }
+
+    pub fn before(mut self, value: Value) -> Self {
+        self.before_value = Some(value);
+        self
+    }
+
+    pub fn after(mut self, value: Value) -> Self {
+        self.after_value = Some(value);
+        self
+    }
+
+    pub fn reason(mut self, reason: impl Into<String>) -> Self {
+        self.reason = Some(reason.into());
+        self
+    }
 }
 
 /// Input for creating a user.
@@ -142,6 +198,34 @@ pub trait PasswordHasherPort: Send + Sync {
     fn verify_password(&self, password: &str, password_hash: &str) -> bool;
 }
 
+/// Outbound port for encrypting TOTP secrets at rest.
+pub trait MfaSecretCipherPort: Send + Sync {
+    fn encrypt(&self, plaintext: &str) -> Result<String, IamError>;
+    fn decrypt(&self, ciphertext: &str) -> Result<String, IamError>;
+}
+
+/// Minimal session state checked on every authenticated request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionState {
+    pub is_active: bool,
+    pub session_version: i64,
+}
+
+/// Outcome of an atomic refresh-token rotation.
+#[derive(Debug, Clone, PartialEq)]
+pub enum RefreshRotation {
+    Rotated {
+        user_id: Uuid,
+        family_id: Uuid,
+        mfa_verified: bool,
+    },
+    Reused {
+        user_id: Uuid,
+        family_id: Uuid,
+    },
+    Invalid,
+}
+
 /// Outbound port for issuing and verifying signed tokens (JWT adapter).
 pub trait TokenIssuerPort: Send + Sync {
     fn issue_access(&self, claims: &AccessTokenClaims) -> Result<String, IamError>;
@@ -159,35 +243,46 @@ pub trait IamRepositoryPort: Send + Sync {
     fn find_user_by_id(&self, id: Uuid) -> BoxFuture<'_, Result<Option<UserAggregate>, IamError>>;
     fn create_user(
         &self,
+        id: Uuid,
         input: &CreateUserInput,
         password_hash: &str,
         created_by: Option<Uuid>,
+        audit: AuditEvent,
     ) -> BoxFuture<'_, Result<UserAggregate, IamError>>;
     fn list_users(
         &self,
         page: u64,
         per_page: u64,
         branch_filter: Option<Vec<Uuid>>,
+        warehouse_filter: Option<Vec<Uuid>>,
     ) -> BoxFuture<'_, Result<(Vec<UserAggregate>, u64), IamError>>;
     fn update_user(
         &self,
         id: Uuid,
         input: &UpdateUserInput,
         password_hash: Option<String>,
+        audit: AuditEvent,
     ) -> BoxFuture<'_, Result<UserAggregate, IamError>>;
-    fn soft_delete_user(&self, id: Uuid) -> BoxFuture<'_, Result<(), IamError>>;
+    fn soft_delete_user(&self, id: Uuid, audit: AuditEvent) -> BoxFuture<'_, Result<(), IamError>>;
     fn touch_last_login(&self, id: Uuid) -> BoxFuture<'_, Result<(), IamError>>;
+    fn session_state(&self, id: Uuid) -> BoxFuture<'_, Result<Option<SessionState>, IamError>>;
 
     fn list_roles(&self) -> BoxFuture<'_, Result<Vec<RoleRecord>, IamError>>;
     fn find_role_by_id(&self, id: Uuid) -> BoxFuture<'_, Result<Option<RoleRecord>, IamError>>;
     fn find_role_by_code(&self, code: &str) -> BoxFuture<'_, Result<Option<RoleRecord>, IamError>>;
-    fn create_role(&self, input: &UpsertRoleInput) -> BoxFuture<'_, Result<RoleRecord, IamError>>;
+    fn create_role(
+        &self,
+        id: Uuid,
+        input: &UpsertRoleInput,
+        audit: AuditEvent,
+    ) -> BoxFuture<'_, Result<RoleRecord, IamError>>;
     fn update_role(
         &self,
         id: Uuid,
         input: &UpsertRoleInput,
+        audit: AuditEvent,
     ) -> BoxFuture<'_, Result<RoleRecord, IamError>>;
-    fn soft_delete_role(&self, id: Uuid) -> BoxFuture<'_, Result<(), IamError>>;
+    fn soft_delete_role(&self, id: Uuid, audit: AuditEvent) -> BoxFuture<'_, Result<(), IamError>>;
     fn list_permissions(&self) -> BoxFuture<'_, Result<Vec<PermissionRecord>, IamError>>;
 
     fn list_approval_matrices(&self) -> BoxFuture<'_, Result<Vec<ApprovalMatrixRecord>, IamError>>;
@@ -201,15 +296,22 @@ pub trait IamRepositoryPort: Send + Sync {
     ) -> BoxFuture<'_, Result<Option<ApprovalMatrixRecord>, IamError>>;
     fn create_approval_matrix(
         &self,
+        id: Uuid,
         input: &UpsertApprovalMatrixInput,
         created_by: Option<Uuid>,
+        audit: AuditEvent,
     ) -> BoxFuture<'_, Result<ApprovalMatrixRecord, IamError>>;
     fn update_approval_matrix(
         &self,
         id: Uuid,
         input: &UpsertApprovalMatrixInput,
+        audit: AuditEvent,
     ) -> BoxFuture<'_, Result<ApprovalMatrixRecord, IamError>>;
-    fn soft_delete_approval_matrix(&self, id: Uuid) -> BoxFuture<'_, Result<(), IamError>>;
+    fn soft_delete_approval_matrix(
+        &self,
+        id: Uuid,
+        audit: AuditEvent,
+    ) -> BoxFuture<'_, Result<(), IamError>>;
 
     fn store_refresh_token(
         &self,
@@ -217,16 +319,18 @@ pub trait IamRepositoryPort: Send + Sync {
         family_id: Uuid,
         token_hash: &str,
         expires_at: DateTime<Utc>,
+        mfa_verified: bool,
     ) -> BoxFuture<'_, Result<Uuid, IamError>>;
     fn find_refresh_token_by_hash(
         &self,
         token_hash: &str,
     ) -> BoxFuture<'_, Result<Option<RefreshTokenRecord>, IamError>>;
-    fn revoke_refresh_token(
+    fn rotate_refresh_token(
         &self,
-        id: Uuid,
-        replaced_by_id: Option<Uuid>,
-    ) -> BoxFuture<'_, Result<(), IamError>>;
+        old_token_hash: &str,
+        new_token_hash: &str,
+        new_expires_at: DateTime<Utc>,
+    ) -> BoxFuture<'_, Result<RefreshRotation, IamError>>;
     fn revoke_refresh_family(&self, family_id: Uuid) -> BoxFuture<'_, Result<(), IamError>>;
 
     fn get_mfa(&self, user_id: Uuid) -> BoxFuture<'_, Result<Option<MfaRecord>, IamError>>;
@@ -235,16 +339,29 @@ pub trait IamRepositoryPort: Send + Sync {
         user_id: Uuid,
         secret: &str,
         is_enabled: bool,
+        audit: AuditEvent,
     ) -> BoxFuture<'_, Result<(), IamError>>;
-
-    fn append_audit(
+    fn delete_mfa(&self, user_id: Uuid, audit: AuditEvent) -> BoxFuture<'_, Result<(), IamError>>;
+    fn create_mfa_challenge(
         &self,
-        event: AuditEvent<'_>,
-    ) -> BoxFuture<'_, Result<AuditEntryRecord, IamError>>;
+        jti: Uuid,
+        user_id: Uuid,
+        expires_at: DateTime<Utc>,
+    ) -> BoxFuture<'_, Result<(), IamError>>;
+    fn consume_mfa_challenge(
+        &self,
+        jti: Uuid,
+        user_id: Uuid,
+    ) -> BoxFuture<'_, Result<bool, IamError>>;
+    fn consume_totp_step(&self, user_id: Uuid, step: i64) -> BoxFuture<'_, Result<bool, IamError>>;
+
+    fn append_audit(&self, event: AuditEvent) -> BoxFuture<'_, Result<AuditEntryRecord, IamError>>;
     fn list_audit(
         &self,
         page: u64,
         per_page: u64,
+        branch_filter: Option<Vec<Uuid>>,
+        own_user_id: Uuid,
     ) -> BoxFuture<'_, Result<(Vec<AuditEntryRecord>, u64), IamError>>;
     fn list_audit_chain(&self) -> BoxFuture<'_, Result<Vec<AuditEntryRecord>, IamError>>;
     fn latest_audit_checkpoint(
@@ -256,6 +373,7 @@ pub trait IamRepositoryPort: Send + Sync {
         to_sequence: i64,
         checkpoint_hash: &str,
         entry_count: i64,
+        signature: &str,
         created_by: Option<Uuid>,
     ) -> BoxFuture<'_, Result<(), IamError>>;
 
@@ -346,11 +464,132 @@ fn validate_approval_matrix_input(input: &UpsertApprovalMatrixInput) -> Result<(
     Ok(())
 }
 
+fn is_super_admin(actor: &UserAggregate) -> bool {
+    actor.roles.iter().any(|role| role == "super_admin")
+}
+
+fn require_permission(actor: &UserAggregate, permission: &str) -> Result<(), IamError> {
+    if is_super_admin(actor) || permission_granted(&actor.permissions, permission) {
+        Ok(())
+    } else {
+        Err(IamError::Forbidden(
+            "actor lacks the required permission".to_string(),
+        ))
+    }
+}
+
+fn ensure_scope_subset(
+    actor: &UserAggregate,
+    branch_scopes: &[Uuid],
+    warehouse_scopes: &[Uuid],
+) -> Result<(), IamError> {
+    if is_super_admin(actor) {
+        return Ok(());
+    }
+    if branch_scopes
+        .iter()
+        .any(|branch| !actor.branch_scopes.contains(branch))
+    {
+        return Err(IamError::Forbidden(
+            "branch scope is outside the actor's scope".to_string(),
+        ));
+    }
+    if warehouse_scopes
+        .iter()
+        .any(|warehouse| !actor.warehouse_scopes.contains(warehouse))
+    {
+        return Err(IamError::Forbidden(
+            "warehouse scope is outside the actor's scope".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn ensure_target_within_actor(
+    actor: &UserAggregate,
+    target: &UserAggregate,
+) -> Result<(), IamError> {
+    if is_super_admin(actor) {
+        return Ok(());
+    }
+    if target
+        .branch_scopes
+        .iter()
+        .any(|branch| !actor.branch_scopes.contains(branch))
+        || target
+            .warehouse_scopes
+            .iter()
+            .any(|warehouse| !actor.warehouse_scopes.contains(warehouse))
+    {
+        return Err(IamError::Forbidden(
+            "target user is outside the actor's scope".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn authorize_role_grant(
+    actor: &UserAggregate,
+    target_roles: Option<&[String]>,
+    new_roles: &[String],
+) -> Result<(), IamError> {
+    if is_super_admin(actor) {
+        return Ok(());
+    }
+    if target_roles.is_some_and(|roles| roles.iter().any(|role| is_protected_role(role))) {
+        return Err(IamError::Forbidden(
+            "only a super admin may manage this role assignment".to_string(),
+        ));
+    }
+    if new_roles
+        .iter()
+        .any(|role| !role_may_be_granted(&actor.roles, role))
+    {
+        return Err(IamError::Forbidden(
+            "actor is not allowed to grant one of the requested roles".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn user_snapshot(user: &UserAggregate) -> Value {
+    serde_json::json!({
+        "username": user.username,
+        "email": user.email,
+        "full_name": user.full_name,
+        "is_active": user.is_active,
+        "roles": user.roles,
+        "branch_scopes": user.branch_scopes,
+        "warehouse_scopes": user.warehouse_scopes,
+    })
+}
+
+fn role_snapshot(role: &RoleRecord) -> Value {
+    serde_json::json!({
+        "code": role.code,
+        "name": role.name,
+        "is_active": role.is_active,
+        "permission_codes": role.permission_codes,
+    })
+}
+
+fn matrix_snapshot(matrix: &ApprovalMatrixRecord) -> Value {
+    serde_json::json!({
+        "document_type": matrix.document_type,
+        "maker_role_codes": matrix.maker_role_codes,
+        "checker_role_codes": matrix.checker_role_codes,
+        "requires_apj": matrix.requires_apj,
+        "requires_mfa": matrix.requires_mfa,
+        "is_active": matrix.is_active,
+    })
+}
+
 /// IAM use-case service. One instance is shared through `AppState`.
 pub struct IamService {
     repository: Arc<dyn IamRepositoryPort>,
     password_hasher: Arc<dyn PasswordHasherPort>,
     token_issuer: Arc<dyn TokenIssuerPort>,
+    mfa_cipher: Arc<dyn MfaSecretCipherPort>,
     config: Arc<AuthConfig>,
     auth_rate_limiter: AuthRateLimiter,
 }
@@ -360,6 +599,7 @@ impl IamService {
         repository: Arc<dyn IamRepositoryPort>,
         password_hasher: Arc<dyn PasswordHasherPort>,
         token_issuer: Arc<dyn TokenIssuerPort>,
+        mfa_cipher: Arc<dyn MfaSecretCipherPort>,
         config: Arc<AuthConfig>,
     ) -> Self {
         let auth_rate_limiter = AuthRateLimiter::new(
@@ -370,6 +610,7 @@ impl IamService {
             repository,
             password_hasher,
             token_issuer,
+            mfa_cipher,
             config,
             auth_rate_limiter,
         }
@@ -380,6 +621,19 @@ impl IamService {
         self.auth_rate_limiter
             .check_and_record(&format!("{scope}:{key}"))
             .map_err(IamError::RateLimited)
+    }
+
+    /// Keyed hash of a canonical JSON request body for idempotency.
+    pub fn idempotency_payload_hash(&self, raw_body: &[u8]) -> Result<String, IamError> {
+        let canonical = match serde_json::from_slice::<Value>(raw_body) {
+            Ok(value) => serde_json::to_string(&value)
+                .map_err(|error| IamError::Internal(error.to_string()))?,
+            Err(_) => String::from_utf8_lossy(raw_body).to_string(),
+        };
+        Ok(super::domain::hmac_sha256_hex(
+            self.config.idempotency_hmac_key.as_bytes(),
+            &canonical,
+        ))
     }
 
     fn claims_for(
@@ -398,7 +652,11 @@ impl IamService {
             branch_scopes: user.branch_scopes.clone(),
             warehouse_scopes: user.warehouse_scopes.clone(),
             mfa_verified,
+            session_version: user.session_version,
             token_type: token_type.to_string(),
+            iss: self.config.jwt_issuer.clone(),
+            aud: self.config.jwt_audience.clone(),
+            jti: Uuid::new_v4().to_string(),
             iat: now,
             exp: now + ttl,
         }
@@ -419,7 +677,13 @@ impl IamService {
         let raw_refresh = generate_refresh_token();
         let expires_at = Utc::now() + Duration::days(self.config.jwt_refresh_expiry_days);
         self.repository
-            .store_refresh_token(user.id, family_id, &sha256_hex(&raw_refresh), expires_at)
+            .store_refresh_token(
+                user.id,
+                family_id,
+                &sha256_hex(&raw_refresh),
+                expires_at,
+                mfa_verified,
+            )
             .await?;
         Ok(TokenPair {
             access_token,
@@ -427,6 +691,37 @@ impl IamService {
             expires_in: self.config.jwt_access_expiry_seconds,
             user: user.clone(),
         })
+    }
+
+    /// Loads the current session state for middleware token validation.
+    pub async fn validate_session(
+        &self,
+        user_id: Uuid,
+        session_version: i64,
+    ) -> Result<bool, IamError> {
+        Ok(self
+            .repository
+            .session_state(user_id)
+            .await?
+            .is_some_and(|state| state.is_active && state.session_version == session_version))
+    }
+
+    /// Decrypts an MFA seed, tolerating plaintext rows created by S0.3 so an
+    /// upgrade does not lock out existing MFA users. The caller re-encrypts
+    /// the seed immediately after successful verification.
+    fn decrypt_mfa_secret(&self, stored: &str) -> Result<(String, bool), IamError> {
+        match self.mfa_cipher.decrypt(stored) {
+            Ok(secret) => Ok((secret, false)),
+            Err(error) => {
+                if !stored.starts_with("v1:")
+                    && super::domain::base32_decode(stored).is_some_and(|bytes| !bytes.is_empty())
+                {
+                    Ok((stored.to_string(), true))
+                } else {
+                    Err(error)
+                }
+            }
+        }
     }
 
     /// Authenticates with username and password (Section 7.1).
@@ -462,12 +757,15 @@ impl IamService {
         let _ = self.repository.touch_last_login(user.id).await;
 
         if user.mfa_enabled {
-            let challenge = self.token_issuer.issue_mfa_challenge(&self.claims_for(
-                &user,
-                false,
-                "mfa_challenge",
-                300,
-            ))?;
+            let claims = self.claims_for(&user, false, "mfa_challenge", 300);
+            let jti = Uuid::parse_str(&claims.jti)
+                .map_err(|_| IamError::Internal("invalid MFA challenge identifier".to_string()))?;
+            let expires_at = DateTime::<Utc>::from_timestamp(claims.exp, 0)
+                .ok_or_else(|| IamError::Internal("invalid challenge expiry".to_string()))?;
+            self.repository
+                .create_mfa_challenge(jti, user.id, expires_at)
+                .await?;
+            let challenge = self.token_issuer.issue_mfa_challenge(&claims)?;
             return Ok(LoginOutcome::MfaRequired {
                 mfa_token: challenge,
                 user,
@@ -475,19 +773,10 @@ impl IamService {
         }
 
         let pair = self.issue_token_pair(&user, Uuid::new_v4(), false).await?;
-        let _ = self
-            .repository
-            .append_audit(AuditEvent {
-                request_id: request_id.map(str::to_string),
-                actor: Some(&user),
-                action: "auth.login",
-                entity_type: Some("users".to_string()),
-                entity_id: Some(user.id.to_string()),
-                before_value: None,
-                after_value: None,
-                reason: None,
-            })
-            .await;
+        let event = AuditEvent::new(Some(&user), "auth.login", request_id)
+            .entity("users", user.id.to_string())
+            .branch(user.branch_scopes.first().copied());
+        let _ = self.repository.append_audit(event).await;
         Ok(LoginOutcome::Authenticated(pair))
     }
 
@@ -520,23 +809,32 @@ impl IamService {
             .await?
             .filter(|record| record.is_enabled)
             .ok_or(IamError::MfaInvalid)?;
-        if !verify_totp(&mfa.secret, code, Utc::now().timestamp()) {
+        let (secret, legacy_secret) = self.decrypt_mfa_secret(&mfa.secret)?;
+        let Some(step) = verify_totp_step(&secret, code, Utc::now().timestamp()) else {
+            return Err(IamError::MfaInvalid);
+        };
+        let jti = Uuid::parse_str(&claims.jti).map_err(|_| IamError::TokenInvalid)?;
+        if !self.repository.consume_mfa_challenge(jti, user_id).await? {
+            return Err(IamError::TokenInvalid);
+        }
+        if !self.repository.consume_totp_step(user_id, step).await? {
             return Err(IamError::MfaInvalid);
         }
+        if legacy_secret {
+            let encrypted = self.mfa_cipher.encrypt(&secret)?;
+            let event = AuditEvent::new(Some(&user), "auth.mfa_secret_rotated", request_id)
+                .entity("users", user_id.to_string())
+                .reason("legacy plaintext TOTP seed encrypted under S0.3.1")
+                .branch(user.branch_scopes.first().copied());
+            self.repository
+                .upsert_mfa(user_id, &encrypted, true, event)
+                .await?;
+        }
         let pair = self.issue_token_pair(&user, Uuid::new_v4(), true).await?;
-        let _ = self
-            .repository
-            .append_audit(AuditEvent {
-                request_id: request_id.map(str::to_string),
-                actor: Some(&user),
-                action: "auth.mfa_verify",
-                entity_type: Some("users".to_string()),
-                entity_id: Some(user.id.to_string()),
-                before_value: None,
-                after_value: None,
-                reason: None,
-            })
-            .await;
+        let event = AuditEvent::new(Some(&user), "auth.mfa_verify", request_id)
+            .entity("users", user.id.to_string())
+            .branch(user.branch_scopes.first().copied());
+        let _ = self.repository.append_audit(event).await;
         Ok(pair)
     }
 
@@ -557,24 +855,18 @@ impl IamService {
             rand::thread_rng().fill_bytes(&mut secret_bytes);
         }
         let secret = super::domain::base32_encode(&secret_bytes);
-        self.repository.upsert_mfa(user_id, &secret, false).await?;
+        let encrypted = self.mfa_cipher.encrypt(&secret)?;
+        let event = AuditEvent::new(Some(&user), "auth.mfa_setup", request_id)
+            .entity("users", user_id.to_string())
+            .after(serde_json::json!({ "mfa_pending": true }))
+            .branch(user.branch_scopes.first().copied());
+        self.repository
+            .upsert_mfa(user_id, &encrypted, false, event)
+            .await?;
         let otpauth_uri = format!(
             "otpauth://totp/PBF%20ERP:{}?secret={}&issuer=PBF%20ERP",
             user.username, secret
         );
-        let _ = self
-            .repository
-            .append_audit(AuditEvent {
-                request_id: request_id.map(str::to_string),
-                actor: Some(&user),
-                action: "auth.mfa_setup",
-                entity_type: Some("users".to_string()),
-                entity_id: Some(user_id.to_string()),
-                before_value: None,
-                after_value: Some(serde_json::json!({ "mfa_pending": true })),
-                reason: None,
-            })
-            .await;
         Ok((secret, otpauth_uri))
     }
 
@@ -590,31 +882,64 @@ impl IamService {
             .get_mfa(user_id)
             .await?
             .ok_or(IamError::MfaInvalid)?;
-        if !verify_totp(&mfa.secret, code, Utc::now().timestamp()) {
+        let (secret, _) = self.decrypt_mfa_secret(&mfa.secret)?;
+        if !verify_totp(&secret, code, Utc::now().timestamp()) {
             return Err(IamError::MfaInvalid);
         }
-        self.repository
-            .upsert_mfa(user_id, &mfa.secret, true)
-            .await?;
-        if let Ok(Some(user)) = self.repository.find_user_by_id(user_id).await {
-            let _ = self
-                .repository
-                .append_audit(AuditEvent {
-                    request_id: request_id.map(str::to_string),
-                    actor: Some(&user),
-                    action: "auth.mfa_enabled",
-                    entity_type: Some("users".to_string()),
-                    entity_id: Some(user_id.to_string()),
-                    before_value: Some(serde_json::json!({ "mfa_enabled": false })),
-                    after_value: Some(serde_json::json!({ "mfa_enabled": true })),
-                    reason: None,
-                })
-                .await;
+        if let Some(user) = self.repository.find_user_by_id(user_id).await? {
+            let encrypted = self.mfa_cipher.encrypt(&secret)?;
+            let event = AuditEvent::new(Some(&user), "auth.mfa_enabled", request_id)
+                .entity("users", user_id.to_string())
+                .before(serde_json::json!({ "mfa_enabled": false }))
+                .after(serde_json::json!({ "mfa_enabled": true }))
+                .branch(user.branch_scopes.first().copied());
+            self.repository
+                .upsert_mfa(user_id, &encrypted, true, event)
+                .await?;
+        } else {
+            return Err(IamError::NotFound("user not found".to_string()));
         }
         Ok(())
     }
 
-    /// Rotates a refresh token. Reuse of a revoked token revokes its family.
+    /// Disables MFA after re-authentication with password and a valid TOTP.
+    /// Every existing session is revoked because its MFA claim is no longer
+    /// trustworthy.
+    pub async fn disable_mfa(
+        &self,
+        user_id: Uuid,
+        password: &str,
+        code: &str,
+        request_id: Option<&str>,
+    ) -> Result<(), IamError> {
+        let user = self
+            .repository
+            .find_user_by_id(user_id)
+            .await?
+            .ok_or_else(|| IamError::NotFound("user not found".to_string()))?;
+        if !self
+            .password_hasher
+            .verify_password(password, &user.password_hash)
+        {
+            return Err(IamError::InvalidCredentials);
+        }
+        let mfa = self
+            .repository
+            .get_mfa(user_id)
+            .await?
+            .filter(|record| record.is_enabled)
+            .ok_or(IamError::MfaInvalid)?;
+        let secret = self.decrypt_mfa_secret(&mfa.secret)?.0;
+        if !verify_totp(&secret, code, Utc::now().timestamp()) {
+            return Err(IamError::MfaInvalid);
+        }
+        let event = AuditEvent::new(Some(&user), "auth.mfa_disabled", request_id)
+            .entity("users", user_id.to_string())
+            .before(serde_json::json!({ "mfa_enabled": true }))
+            .after(serde_json::json!({ "mfa_enabled": false }))
+            .branch(user.branch_scopes.first().copied());
+        self.repository.delete_mfa(user_id, event).await
+    }
     pub async fn refresh(
         &self,
         raw_refresh_token: &str,
@@ -624,74 +949,56 @@ impl IamService {
         if raw.is_empty() {
             return Err(IamError::TokenInvalid);
         }
-        let record = self
+        let new_raw = generate_refresh_token();
+        let new_expires_at = Utc::now() + Duration::days(self.config.jwt_refresh_expiry_days);
+        let rotation = self
             .repository
-            .find_refresh_token_by_hash(&sha256_hex(raw))
-            .await?
-            .ok_or(IamError::TokenInvalid)?;
-        if record.expires_at <= Utc::now() {
-            return Err(IamError::TokenInvalid);
-        }
-        if record.revoked_at.is_some() {
-            // Reuse detection: a rotated/revoked token was presented again.
-            let _ = self
-                .repository
-                .revoke_refresh_family(record.family_id)
-                .await;
-            if let Ok(Some(user)) = self.repository.find_user_by_id(record.user_id).await {
-                let _ = self
-                    .repository
-                    .append_audit(AuditEvent {
-                        request_id: request_id.map(str::to_string),
-                        actor: Some(&user),
-                        action: "auth.refresh_reuse_detected",
-                        entity_type: Some("refresh_tokens".to_string()),
-                        entity_id: Some(record.family_id.to_string()),
-                        before_value: None,
-                        after_value: None,
-                        reason: Some(
-                            "revoked refresh token presented again; family revoked".to_string(),
-                        ),
-                    })
-                    .await;
+            .rotate_refresh_token(&sha256_hex(raw), &sha256_hex(&new_raw), new_expires_at)
+            .await?;
+        let (user_id, family_id, mfa_verified) = match rotation {
+            RefreshRotation::Rotated {
+                user_id,
+                family_id,
+                mfa_verified,
+            } => (user_id, family_id, mfa_verified),
+            RefreshRotation::Reused { user_id, family_id } => {
+                if let Ok(Some(user)) = self.repository.find_user_by_id(user_id).await {
+                    let event =
+                        AuditEvent::new(Some(&user), "auth.refresh_reuse_detected", request_id)
+                            .entity("refresh_tokens", family_id.to_string())
+                            .reason("revoked refresh token presented again; family revoked")
+                            .branch(user.branch_scopes.first().copied());
+                    let _ = self.repository.append_audit(event).await;
+                }
+                return Err(IamError::TokenReuseDetected);
             }
-            return Err(IamError::TokenReuseDetected);
-        }
+            RefreshRotation::Invalid => return Err(IamError::TokenInvalid),
+        };
         let user = self
             .repository
-            .find_user_by_id(record.user_id)
+            .find_user_by_id(user_id)
             .await?
             .ok_or(IamError::TokenInvalid)?;
         if !user.is_active {
+            let _ = self.repository.revoke_refresh_family(family_id).await;
             return Err(IamError::UserInactive);
         }
-        // High-risk sessions keep their MFA-verified status only when MFA is
-        // enabled and was verified; a refresh cannot upgrade verification.
-        let mfa_verified = user.mfa_enabled && requires_mfa(&user.roles);
-        let pair = self
-            .issue_token_pair(&user, record.family_id, mfa_verified)
-            .await?;
-        // Mark the old token as replaced by the newest family member. The new
-        // token row is the only active one; find it through a fresh hash lookup
-        // is unnecessary because revocation only needs the old row id and the
-        // replacement linkage is informational.
-        self.repository
-            .revoke_refresh_token(record.id, None)
-            .await?;
-        let _ = self
-            .repository
-            .append_audit(AuditEvent {
-                request_id: request_id.map(str::to_string),
-                actor: Some(&user),
-                action: "auth.refresh",
-                entity_type: Some("users".to_string()),
-                entity_id: Some(user.id.to_string()),
-                before_value: None,
-                after_value: None,
-                reason: None,
-            })
-            .await;
-        Ok(pair)
+        let access_token = self.token_issuer.issue_access(&self.claims_for(
+            &user,
+            mfa_verified,
+            "access",
+            self.config.jwt_access_expiry_seconds,
+        ))?;
+        let event = AuditEvent::new(Some(&user), "auth.refresh", request_id)
+            .entity("users", user.id.to_string())
+            .branch(user.branch_scopes.first().copied());
+        let _ = self.repository.append_audit(event).await;
+        Ok(TokenPair {
+            access_token,
+            refresh_token: new_raw,
+            expires_in: self.config.jwt_access_expiry_seconds,
+            user,
+        })
     }
 
     /// Revokes the presented refresh token (or its whole family when absent).
@@ -715,19 +1022,10 @@ impl IamService {
                 .await?;
         }
         if let Ok(Some(user)) = self.repository.find_user_by_id(user_id).await {
-            let _ = self
-                .repository
-                .append_audit(AuditEvent {
-                    request_id: request_id.map(str::to_string),
-                    actor: Some(&user),
-                    action: "auth.logout",
-                    entity_type: Some("users".to_string()),
-                    entity_id: Some(user.id.to_string()),
-                    before_value: None,
-                    after_value: None,
-                    reason: None,
-                })
-                .await;
+            let event = AuditEvent::new(Some(&user), "auth.logout", request_id)
+                .entity("users", user.id.to_string())
+                .branch(user.branch_scopes.first().copied());
+            let _ = self.repository.append_audit(event).await;
         }
         Ok(())
     }
@@ -739,14 +1037,37 @@ impl IamService {
             .ok_or_else(|| IamError::NotFound("user not found".to_string()))
     }
 
-    pub async fn list_users(
+    pub async fn get_user_for_actor(
         &self,
+        actor: &UserAggregate,
+        id: Uuid,
+    ) -> Result<UserAggregate, IamError> {
+        require_permission(actor, "users.read")?;
+        let user = self.get_user(id).await?;
+        ensure_target_within_actor(actor, &user)?;
+        Ok(user)
+    }
+
+    pub async fn list_users_for_actor(
+        &self,
+        actor: &UserAggregate,
         page: u64,
         per_page: u64,
-        branch_filter: Option<Vec<Uuid>>,
     ) -> Result<(Vec<UserAggregate>, u64), IamError> {
+        require_permission(actor, "users.read")?;
+        if is_super_admin(actor) {
+            return self.repository.list_users(page, per_page, None, None).await;
+        }
+        if actor.branch_scopes.is_empty() {
+            return Ok((vec![actor.clone()], 1));
+        }
         self.repository
-            .list_users(page, per_page, branch_filter)
+            .list_users(
+                page,
+                per_page,
+                Some(actor.branch_scopes.clone()),
+                Some(actor.warehouse_scopes.clone()),
+            )
             .await
     }
 
@@ -782,10 +1103,19 @@ impl IamService {
 
     pub async fn list_audit(
         &self,
+        actor: &UserAggregate,
         page: u64,
         per_page: u64,
     ) -> Result<(Vec<AuditEntryRecord>, u64), IamError> {
-        self.repository.list_audit(page, per_page).await
+        require_permission(actor, "audit_logs.read")?;
+        let branch_filter = if is_super_admin(actor) {
+            None
+        } else {
+            Some(actor.branch_scopes.clone())
+        };
+        self.repository
+            .list_audit(page, per_page, branch_filter, actor.id)
+            .await
     }
 
     pub async fn begin_idempotency(
@@ -815,47 +1145,69 @@ impl IamService {
         self.repository.abort_idempotency(id).await
     }
 
+    async fn role_codes_for_ids(&self, role_ids: &[Uuid]) -> Result<Vec<String>, IamError> {
+        let mut codes = Vec::with_capacity(role_ids.len());
+        for role_id in role_ids {
+            let role = self
+                .repository
+                .find_role_by_id(*role_id)
+                .await?
+                .ok_or_else(|| IamError::Validation("role not found".to_string()))?;
+            if !role.is_active {
+                return Err(IamError::Validation(
+                    "inactive roles cannot be assigned".to_string(),
+                ));
+            }
+            codes.push(role.code);
+        }
+        Ok(codes)
+    }
+
     pub async fn create_user(
         &self,
         actor: &UserAggregate,
         input: &CreateUserInput,
         request_id: Option<&str>,
     ) -> Result<UserAggregate, IamError> {
+        require_permission(actor, "users.create")?;
         validate_password(&input.password).map_err(IamError::Validation)?;
         if input.username.trim().is_empty() || input.email.trim().is_empty() {
             return Err(IamError::Validation(
                 "username and email are required".to_string(),
             ));
         }
+        ensure_scope_subset(actor, &input.branch_scopes, &input.warehouse_scopes)?;
+        let role_codes = self.role_codes_for_ids(&input.role_ids).await?;
+        authorize_role_grant(actor, None, &role_codes)?;
         let password_hash = self.password_hasher.hash_password(&input.password)?;
+        let user_id = Uuid::new_v4();
+        let event = AuditEvent::new(Some(actor), "users.create", request_id)
+            .entity("users", user_id.to_string())
+            .after(serde_json::json!({
+                "username": input.username.trim(),
+                "email": input.email.trim(),
+                "full_name": input.full_name.trim(),
+                "roles": role_codes,
+                "branch_scopes": input.branch_scopes,
+                "warehouse_scopes": input.warehouse_scopes,
+            }))
+            .branch(input.branch_scopes.first().copied());
         let mut repository_input = input.clone();
         repository_input.password.clear();
-        let created = self
-            .repository
-            .create_user(&repository_input, &password_hash, Some(actor.id))
-            .await?;
-        let _ = self
-            .repository
-            .append_audit(AuditEvent {
-                request_id: request_id.map(str::to_string),
-                actor: Some(actor),
-                action: "users.create",
-                entity_type: Some("users".to_string()),
-                entity_id: Some(created.id.to_string()),
-                before_value: None,
-                after_value: Some(serde_json::json!({
-                    "username": created.username,
-                    "email": created.email,
-                    "roles": created.roles,
-                })),
-                reason: None,
-            })
-            .await;
-        Ok(created)
+        self.repository
+            .create_user(
+                user_id,
+                &repository_input,
+                &password_hash,
+                Some(actor.id),
+                event,
+            )
+            .await
     }
 
     /// Updates a user profile, credentials, and bindings, then audits the
-    /// change. Password policy and hashing stay out of the transport layer.
+    /// change in the same database transaction. Password policy and hashing
+    /// stay out of the transport layer.
     pub async fn update_user(
         &self,
         actor: &UserAggregate,
@@ -863,11 +1215,27 @@ impl IamService {
         input: &UpdateUserInput,
         request_id: Option<&str>,
     ) -> Result<UserAggregate, IamError> {
+        require_permission(actor, "users.update")?;
         let existing = self
             .repository
             .find_user_by_id(id)
             .await?
             .ok_or_else(|| IamError::NotFound("user not found".to_string()))?;
+        ensure_target_within_actor(actor, &existing)?;
+        let branch_scopes = input
+            .branch_scopes
+            .clone()
+            .unwrap_or_else(|| existing.branch_scopes.clone());
+        let warehouse_scopes = input
+            .warehouse_scopes
+            .clone()
+            .unwrap_or_else(|| existing.warehouse_scopes.clone());
+        ensure_scope_subset(actor, &branch_scopes, &warehouse_scopes)?;
+        let role_codes = match &input.role_ids {
+            Some(role_ids) => self.role_codes_for_ids(role_ids).await?,
+            None => existing.roles.clone(),
+        };
+        authorize_role_grant(actor, Some(&existing.roles), &role_codes)?;
         let password_hash = match &input.password {
             Some(password) => {
                 validate_password(password).map_err(IamError::Validation)?;
@@ -875,73 +1243,51 @@ impl IamService {
             }
             None => None,
         };
+        let before = user_snapshot(&existing);
+        let after = serde_json::json!({
+            "username": existing.username,
+            "email": input.email.clone().unwrap_or_else(|| existing.email.clone()),
+            "full_name": input.full_name.clone().unwrap_or_else(|| existing.full_name.clone()),
+            "is_active": input.is_active.unwrap_or(existing.is_active),
+            "roles": role_codes,
+            "branch_scopes": branch_scopes,
+            "warehouse_scopes": warehouse_scopes,
+            "password_changed": input.password.is_some(),
+        });
+        let event = AuditEvent::new(Some(actor), "users.update", request_id)
+            .entity("users", id.to_string())
+            .branch(branch_scopes.first().copied())
+            .before(before)
+            .after(after);
         let mut repository_input = input.clone();
         repository_input.password = None;
-        let updated = self
-            .repository
-            .update_user(id, &repository_input, password_hash)
-            .await?;
-        let _ = self
-            .repository
-            .append_audit(AuditEvent {
-                request_id: request_id.map(str::to_string),
-                actor: Some(actor),
-                action: "users.update",
-                entity_type: Some("users".to_string()),
-                entity_id: Some(id.to_string()),
-                before_value: Some(serde_json::json!({
-                    "email": existing.email,
-                    "full_name": existing.full_name,
-                    "is_active": existing.is_active,
-                    "roles": existing.roles,
-                    "branch_scopes": existing.branch_scopes,
-                    "warehouse_scopes": existing.warehouse_scopes,
-                })),
-                after_value: Some(serde_json::json!({
-                    "email": updated.email,
-                    "full_name": updated.full_name,
-                    "is_active": updated.is_active,
-                    "roles": updated.roles,
-                    "branch_scopes": updated.branch_scopes,
-                    "warehouse_scopes": updated.warehouse_scopes,
-                    "password_changed": input.password.is_some(),
-                })),
-                reason: None,
-            })
-            .await;
-        Ok(updated)
+        self.repository
+            .update_user(id, &repository_input, password_hash, event)
+            .await
     }
 
-    /// Deactivates a user and revokes its refresh tokens, with an audit entry.
+    /// Deactivates a user, revokes sessions, and writes the audit entry in the
+    /// same transaction.
     pub async fn delete_user(
         &self,
         actor: &UserAggregate,
         id: Uuid,
         request_id: Option<&str>,
     ) -> Result<(), IamError> {
+        require_permission(actor, "users.delete")?;
         let existing = self
             .repository
             .find_user_by_id(id)
             .await?
             .ok_or_else(|| IamError::NotFound("user not found".to_string()))?;
-        self.repository.soft_delete_user(id).await?;
-        let _ = self
-            .repository
-            .append_audit(AuditEvent {
-                request_id: request_id.map(str::to_string),
-                actor: Some(actor),
-                action: "users.delete",
-                entity_type: Some("users".to_string()),
-                entity_id: Some(id.to_string()),
-                before_value: Some(serde_json::json!({
-                    "username": existing.username,
-                    "is_active": existing.is_active,
-                })),
-                after_value: Some(serde_json::json!({ "is_active": false })),
-                reason: None,
-            })
-            .await;
-        Ok(())
+        ensure_target_within_actor(actor, &existing)?;
+        authorize_role_grant(actor, Some(&existing.roles), &[])?;
+        let event = AuditEvent::new(Some(actor), "users.delete", request_id)
+            .entity("users", id.to_string())
+            .branch(existing.branch_scopes.first().copied())
+            .before(user_snapshot(&existing))
+            .after(serde_json::json!({ "is_active": false }));
+        self.repository.soft_delete_user(id, event).await
     }
 
     pub async fn create_role(
@@ -950,12 +1296,18 @@ impl IamService {
         input: &UpsertRoleInput,
         request_id: Option<&str>,
     ) -> Result<RoleRecord, IamError> {
+        require_permission(actor, "roles.create")?;
         validate_role_input(input)?;
-        let created = self.repository.create_role(input).await?;
-        let _ = self
-            .audit_role_change(actor, "roles.create", None, &created, request_id)
-            .await;
-        Ok(created)
+        let role_id = Uuid::new_v4();
+        let event = AuditEvent::new(Some(actor), "roles.create", request_id)
+            .entity("roles", role_id.to_string())
+            .after(serde_json::json!({
+                "code": input.code.trim(),
+                "name": input.name.trim(),
+                "is_active": input.is_active,
+                "permission_ids": input.permission_ids,
+            }));
+        self.repository.create_role(role_id, input, event).await
     }
 
     pub async fn update_role(
@@ -965,17 +1317,28 @@ impl IamService {
         input: &UpsertRoleInput,
         request_id: Option<&str>,
     ) -> Result<RoleRecord, IamError> {
+        require_permission(actor, "roles.update")?;
         validate_role_input(input)?;
         let existing = self
             .repository
             .find_role_by_id(id)
             .await?
             .ok_or_else(|| IamError::NotFound("role not found".to_string()))?;
-        let updated = self.repository.update_role(id, input).await?;
-        let _ = self
-            .audit_role_change(actor, "roles.update", Some(&existing), &updated, request_id)
-            .await;
-        Ok(updated)
+        if existing.is_system && (!input.is_active || input.code.trim() != existing.code) {
+            return Err(IamError::Forbidden(
+                "system roles cannot be renamed or deactivated".to_string(),
+            ));
+        }
+        let event = AuditEvent::new(Some(actor), "roles.update", request_id)
+            .entity("roles", id.to_string())
+            .before(role_snapshot(&existing))
+            .after(serde_json::json!({
+                "code": input.code.trim(),
+                "name": input.name.trim(),
+                "is_active": input.is_active,
+                "permission_ids": input.permission_ids,
+            }));
+        self.repository.update_role(id, input, event).await
     }
 
     pub async fn delete_role(
@@ -984,46 +1347,17 @@ impl IamService {
         id: Uuid,
         request_id: Option<&str>,
     ) -> Result<(), IamError> {
+        require_permission(actor, "roles.delete")?;
         let existing = self
             .repository
             .find_role_by_id(id)
             .await?
             .ok_or_else(|| IamError::NotFound("role not found".to_string()))?;
-        self.repository.soft_delete_role(id).await?;
-        let _ = self
-            .audit_role_change(actor, "roles.delete", None, &existing, request_id)
-            .await;
-        Ok(())
-    }
-
-    async fn audit_role_change(
-        &self,
-        actor: &UserAggregate,
-        action: &str,
-        before: Option<&RoleRecord>,
-        after: &RoleRecord,
-        request_id: Option<&str>,
-    ) -> Result<AuditEntryRecord, IamError> {
-        let to_json = |role: &RoleRecord| {
-            serde_json::json!({
-                "code": role.code,
-                "name": role.name,
-                "is_active": role.is_active,
-                "permission_codes": role.permission_codes,
-            })
-        };
-        self.repository
-            .append_audit(AuditEvent {
-                request_id: request_id.map(str::to_string),
-                actor: Some(actor),
-                action,
-                entity_type: Some("roles".to_string()),
-                entity_id: Some(after.id.to_string()),
-                before_value: before.map(to_json),
-                after_value: Some(to_json(after)),
-                reason: None,
-            })
-            .await
+        let event = AuditEvent::new(Some(actor), "roles.delete", request_id)
+            .entity("roles", id.to_string())
+            .before(role_snapshot(&existing))
+            .after(serde_json::json!({ "is_active": false }));
+        self.repository.soft_delete_role(id, event).await
     }
 
     pub async fn create_approval_matrix(
@@ -1032,21 +1366,22 @@ impl IamService {
         input: &UpsertApprovalMatrixInput,
         request_id: Option<&str>,
     ) -> Result<ApprovalMatrixRecord, IamError> {
+        require_permission(actor, "approval_matrices.create")?;
         validate_approval_matrix_input(input)?;
-        let created = self
-            .repository
-            .create_approval_matrix(input, Some(actor.id))
-            .await?;
-        let _ = self
-            .audit_approval_matrix_change(
-                actor,
-                "approval_matrices.create",
-                None,
-                &created,
-                request_id,
-            )
-            .await;
-        Ok(created)
+        let matrix_id = Uuid::new_v4();
+        let event = AuditEvent::new(Some(actor), "approval_matrices.create", request_id)
+            .entity("approval_matrices", matrix_id.to_string())
+            .after(serde_json::json!({
+                "document_type": input.document_type.trim(),
+                "maker_role_codes": input.maker_role_codes,
+                "checker_role_codes": input.checker_role_codes,
+                "requires_apj": input.requires_apj,
+                "requires_mfa": input.requires_mfa,
+                "is_active": input.is_active,
+            }));
+        self.repository
+            .create_approval_matrix(matrix_id, input, Some(actor.id), event)
+            .await
     }
 
     pub async fn update_approval_matrix(
@@ -1056,23 +1391,27 @@ impl IamService {
         input: &UpsertApprovalMatrixInput,
         request_id: Option<&str>,
     ) -> Result<ApprovalMatrixRecord, IamError> {
+        require_permission(actor, "approval_matrices.update")?;
         validate_approval_matrix_input(input)?;
         let existing = self
             .repository
             .find_approval_matrix_by_id(id)
             .await?
             .ok_or_else(|| IamError::NotFound("approval matrix not found".to_string()))?;
-        let updated = self.repository.update_approval_matrix(id, input).await?;
-        let _ = self
-            .audit_approval_matrix_change(
-                actor,
-                "approval_matrices.update",
-                Some(&existing),
-                &updated,
-                request_id,
-            )
-            .await;
-        Ok(updated)
+        let event = AuditEvent::new(Some(actor), "approval_matrices.update", request_id)
+            .entity("approval_matrices", id.to_string())
+            .before(matrix_snapshot(&existing))
+            .after(serde_json::json!({
+                "document_type": input.document_type.trim(),
+                "maker_role_codes": input.maker_role_codes,
+                "checker_role_codes": input.checker_role_codes,
+                "requires_apj": input.requires_apj,
+                "requires_mfa": input.requires_mfa,
+                "is_active": input.is_active,
+            }));
+        self.repository
+            .update_approval_matrix(id, input, event)
+            .await
     }
 
     pub async fn delete_approval_matrix(
@@ -1081,54 +1420,17 @@ impl IamService {
         id: Uuid,
         request_id: Option<&str>,
     ) -> Result<(), IamError> {
+        require_permission(actor, "approval_matrices.delete")?;
         let existing = self
             .repository
             .find_approval_matrix_by_id(id)
             .await?
             .ok_or_else(|| IamError::NotFound("approval matrix not found".to_string()))?;
-        self.repository.soft_delete_approval_matrix(id).await?;
-        let _ = self
-            .audit_approval_matrix_change(
-                actor,
-                "approval_matrices.delete",
-                None,
-                &existing,
-                request_id,
-            )
-            .await;
-        Ok(())
-    }
-
-    async fn audit_approval_matrix_change(
-        &self,
-        actor: &UserAggregate,
-        action: &str,
-        before: Option<&ApprovalMatrixRecord>,
-        after: &ApprovalMatrixRecord,
-        request_id: Option<&str>,
-    ) -> Result<AuditEntryRecord, IamError> {
-        let to_json = |matrix: &ApprovalMatrixRecord| {
-            serde_json::json!({
-                "document_type": matrix.document_type,
-                "maker_role_codes": matrix.maker_role_codes,
-                "checker_role_codes": matrix.checker_role_codes,
-                "requires_apj": matrix.requires_apj,
-                "requires_mfa": matrix.requires_mfa,
-                "is_active": matrix.is_active,
-            })
-        };
-        self.repository
-            .append_audit(AuditEvent {
-                request_id: request_id.map(str::to_string),
-                actor: Some(actor),
-                action,
-                entity_type: Some("approval_matrices".to_string()),
-                entity_id: Some(after.id.to_string()),
-                before_value: before.map(to_json),
-                after_value: Some(to_json(after)),
-                reason: None,
-            })
-            .await
+        let event = AuditEvent::new(Some(actor), "approval_matrices.delete", request_id)
+            .entity("approval_matrices", id.to_string())
+            .before(matrix_snapshot(&existing))
+            .after(serde_json::json!({ "is_active": false }));
+        self.repository.soft_delete_approval_matrix(id, event).await
     }
 
     /// Evaluates whether the checker may approve a document of the given type.
@@ -1139,18 +1441,38 @@ impl IamService {
         checker: &UserAggregate,
         checker_mfa_verified: bool,
     ) -> Result<MakerCheckerDecision, IamError> {
+        require_permission(checker, "approval.approve")?;
         let matrix = self
             .repository
             .find_approval_matrix_by_document_type(document_type)
             .await?
             .ok_or_else(|| IamError::NotFound("approval matrix not found".to_string()))?;
+        let maker = self
+            .repository
+            .find_user_by_id(maker_user_id)
+            .await?
+            .ok_or_else(|| IamError::NotFound("maker user not found".to_string()))?;
         Ok(evaluate_maker_checker(
             &matrix,
-            maker_user_id,
+            maker.id,
+            &maker.roles,
             checker.id,
             &checker.roles,
             checker_mfa_verified,
         ))
+    }
+
+    /// HMAC over checkpoint fields using a key held outside PostgreSQL, so a
+    /// database administrator cannot forge a replacement checkpoint.
+    fn checkpoint_signature(
+        &self,
+        from_sequence: i64,
+        to_sequence: i64,
+        checkpoint_hash: &str,
+        entry_count: i64,
+    ) -> String {
+        let payload = format!("{from_sequence}|{to_sequence}|{checkpoint_hash}|{entry_count}");
+        super::domain::hmac_sha256_hex(self.config.audit_hmac_key.as_bytes(), &payload)
     }
 
     /// Verifies the audit hash chain and records a checkpoint when valid.
@@ -1163,17 +1485,28 @@ impl IamService {
         actor: &UserAggregate,
         request_id: Option<&str>,
     ) -> Result<ChainVerification, IamError> {
+        require_permission(actor, "audit_logs.verify")?;
         let entries = self.repository.list_audit_chain().await?;
         let mut first_invalid = super::domain::first_invalid_sequence(&entries);
         if first_invalid.is_none()
             && let Some(checkpoint) = self.repository.latest_audit_checkpoint().await?
         {
-            match entries
+            let expected_signature = self.checkpoint_signature(
+                checkpoint.from_sequence,
+                checkpoint.to_sequence,
+                &checkpoint.checkpoint_hash,
+                checkpoint.entry_count,
+            );
+            let hash_matches = entries
                 .iter()
                 .find(|entry| entry.sequence_no == checkpoint.to_sequence)
-            {
-                Some(entry) if entry.entry_hash == checkpoint.checkpoint_hash => {}
-                _ => first_invalid = Some(checkpoint.to_sequence),
+                .is_some_and(|entry| entry.entry_hash == checkpoint.checkpoint_hash);
+            let signature_matches = checkpoint
+                .signature
+                .as_deref()
+                .is_none_or(|signature| signature == expected_signature);
+            if !hash_matches || !signature_matches {
+                first_invalid = Some(checkpoint.to_sequence);
             }
         }
         let verification = ChainVerification {
@@ -1184,6 +1517,12 @@ impl IamService {
         if verification.valid
             && let (Some(first), Some(last)) = (entries.first(), entries.last())
         {
+            let signature = self.checkpoint_signature(
+                first.sequence_no,
+                last.sequence_no,
+                &last.entry_hash,
+                entries.len() as i64,
+            );
             let _ = self
                 .repository
                 .create_audit_checkpoint(
@@ -1191,27 +1530,19 @@ impl IamService {
                     last.sequence_no,
                     &last.entry_hash,
                     entries.len() as i64,
+                    &signature,
                     Some(actor.id),
                 )
                 .await;
         }
-        let _ = self
-            .repository
-            .append_audit(AuditEvent {
-                request_id: request_id.map(str::to_string),
-                actor: Some(actor),
-                action: "audit_logs.verify_chain",
-                entity_type: Some("audit_logs".to_string()),
-                entity_id: None,
-                before_value: None,
-                after_value: Some(serde_json::json!({
-                    "valid": verification.valid,
-                    "checked_entries": verification.checked_entries,
-                    "first_invalid_sequence": verification.first_invalid_sequence,
-                })),
-                reason: None,
-            })
-            .await;
+        let event = AuditEvent::new(Some(actor), "audit_logs.verify_chain", request_id)
+            .entity("audit_logs", "chain")
+            .after(serde_json::json!({
+                "valid": verification.valid,
+                "checked_entries": verification.checked_entries,
+                "first_invalid_sequence": verification.first_invalid_sequence,
+            }));
+        let _ = self.repository.append_audit(event).await;
         Ok(verification)
     }
 }

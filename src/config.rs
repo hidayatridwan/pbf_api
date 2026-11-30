@@ -45,6 +45,9 @@ pub struct AppConfig {
     pub host: String,
     pub port: u16,
     pub database_url: String,
+    /// Privileged connection used only to apply migrations. Production must
+    /// provide a different role from `database_url` (Section 6.4 D).
+    pub migrator_database_url: Option<String>,
     pub database_max_connections: u32,
     pub database_min_connections: u32,
     pub database_acquire_timeout: Duration,
@@ -88,6 +91,22 @@ impl AppConfig {
         let database_max_connections = parse_optional_u32("DATABASE_MAX_CONNECTIONS", 20)?;
         let database_min_connections = parse_optional_u32("DATABASE_MIN_CONNECTIONS", 2)?;
         let acquire_timeout_secs = parse_optional_u64("DATABASE_ACQUIRE_TIMEOUT_SECS", 5)?;
+        let migrator_database_url = env::var("MIGRATOR_DATABASE_URL")
+            .ok()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty());
+        if app_env.is_production() && migrator_database_url.is_none() {
+            return Err(ConfigError::MissingVar("MIGRATOR_DATABASE_URL"));
+        }
+        if app_env.is_production()
+            && migrator_database_url.as_deref() == Some(database_url.as_str())
+        {
+            return Err(ConfigError::InvalidVar {
+                key: "MIGRATOR_DATABASE_URL",
+                reason: "production requires a migrator role distinct from the runtime role"
+                    .to_string(),
+            });
+        }
 
         if database_max_connections == 0 || database_min_connections > database_max_connections {
             return Err(ConfigError::InvalidVar {
@@ -106,6 +125,7 @@ impl AppConfig {
             host,
             port,
             database_url,
+            migrator_database_url,
             database_max_connections,
             database_min_connections,
             database_acquire_timeout: Duration::from_secs(acquire_timeout_secs),
@@ -133,6 +153,11 @@ pub struct AuthConfig {
     pub jwt_secret: String,
     pub jwt_access_expiry_seconds: i64,
     pub jwt_refresh_expiry_days: i64,
+    pub jwt_issuer: String,
+    pub jwt_audience: String,
+    pub idempotency_hmac_key: String,
+    pub audit_hmac_key: String,
+    pub mfa_encryption_key: String,
     pub seed_admin_username: Option<String>,
     pub seed_admin_email: Option<String>,
     pub seed_admin_password: Option<String>,
@@ -144,6 +169,11 @@ impl AuthConfig {
     /// Fallback secret used only outside production so local development and
     /// tests run without extra setup. Production must set `JWT_SECRET`.
     pub const DEV_FALLBACK_SECRET: &'static str = "dev-only-jwt-secret-change-me-at-least-32-bytes";
+    pub const DEV_FALLBACK_HMAC_KEY: &'static str =
+        "dev-only-idempotency-hmac-key-at-least-32-bytes";
+    pub const DEV_FALLBACK_AUDIT_KEY: &'static str = "dev-only-audit-checkpoint-hmac-key-32-bytes";
+    pub const DEV_FALLBACK_MFA_KEY: &'static str =
+        "6465762d6f6e6c792d6d66612d6b65792d33322d62797465732d6c6f6e672121";
 
     /// Loads auth settings from the environment for the given app environment.
     pub fn from_env(app_env: AppEnvironment) -> Result<Self, ConfigError> {
@@ -196,10 +226,71 @@ impl AuthConfig {
             .and_then(|value| value.trim().parse::<u64>().ok())
             .unwrap_or(60)
             .max(1);
+        let jwt_issuer = env::var("JWT_ISSUER")
+            .map(|value| value.trim().to_string())
+            .ok()
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| "pbf-api".to_string());
+        let jwt_audience = env::var("JWT_AUDIENCE")
+            .map(|value| value.trim().to_string())
+            .ok()
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| "pbf-clients".to_string());
+        let idempotency_hmac_key = env::var("IDEMPOTENCY_HMAC_KEY")
+            .map(|value| value.trim().to_string())
+            .ok()
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| Self::DEV_FALLBACK_HMAC_KEY.to_string());
+        if app_env.is_production()
+            && (idempotency_hmac_key == Self::DEV_FALLBACK_HMAC_KEY
+                || idempotency_hmac_key.len() < 32)
+        {
+            return Err(ConfigError::InvalidVar {
+                key: "IDEMPOTENCY_HMAC_KEY",
+                reason: "production requires a key of at least 32 bytes".to_string(),
+            });
+        }
+        let audit_hmac_key = env::var("AUDIT_CHECKPOINT_HMAC_KEY")
+            .map(|value| value.trim().to_string())
+            .ok()
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| Self::DEV_FALLBACK_AUDIT_KEY.to_string());
+        if app_env.is_production()
+            && (audit_hmac_key == Self::DEV_FALLBACK_AUDIT_KEY || audit_hmac_key.len() < 32)
+        {
+            return Err(ConfigError::InvalidVar {
+                key: "AUDIT_CHECKPOINT_HMAC_KEY",
+                reason: "production requires a key of at least 32 bytes".to_string(),
+            });
+        }
+        let mfa_encryption_key = env::var("MFA_ENCRYPTION_KEY")
+            .map(|value| value.trim().to_string())
+            .ok()
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| Self::DEV_FALLBACK_MFA_KEY.to_string());
+        if app_env.is_production() && mfa_encryption_key == Self::DEV_FALLBACK_MFA_KEY {
+            return Err(ConfigError::InvalidVar {
+                key: "MFA_ENCRYPTION_KEY",
+                reason: "production requires a dedicated 64-hex-character key".to_string(),
+            });
+        }
+        if mfa_encryption_key.len() != 64
+            || !mfa_encryption_key.chars().all(|ch| ch.is_ascii_hexdigit())
+        {
+            return Err(ConfigError::InvalidVar {
+                key: "MFA_ENCRYPTION_KEY",
+                reason: "must be 64 hex characters (32 bytes)".to_string(),
+            });
+        }
         Ok(Self {
             jwt_secret,
             jwt_access_expiry_seconds: access_raw,
             jwt_refresh_expiry_days: refresh_raw,
+            jwt_issuer,
+            jwt_audience,
+            idempotency_hmac_key,
+            audit_hmac_key,
+            mfa_encryption_key,
             seed_admin_username: optional("SEED_ADMIN_USERNAME"),
             seed_admin_email: optional("SEED_ADMIN_EMAIL"),
             seed_admin_password: optional("SEED_ADMIN_PASSWORD"),
@@ -214,6 +305,11 @@ impl AuthConfig {
             jwt_secret: "test-only-jwt-secret-at-least-32-bytes-long".to_string(),
             jwt_access_expiry_seconds: 900,
             jwt_refresh_expiry_days: 7,
+            jwt_issuer: "pbf-api".to_string(),
+            jwt_audience: "pbf-clients".to_string(),
+            idempotency_hmac_key: "test-only-idempotency-hmac-key-32-bytes".to_string(),
+            audit_hmac_key: "test-only-audit-checkpoint-hmac-key-32-bytes".to_string(),
+            mfa_encryption_key: Self::DEV_FALLBACK_MFA_KEY.to_string(),
             seed_admin_username: None,
             seed_admin_email: None,
             seed_admin_password: None,

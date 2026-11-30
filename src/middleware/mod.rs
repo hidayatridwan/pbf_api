@@ -160,10 +160,17 @@ impl FromRequestParts<AppState> for AuthContext {
                 AppError::Unauthorized("Token autentikasi tidak ditemukan.".to_string())
             })?;
 
+        let mut validation = Validation::default();
+        validation.set_issuer(&[state.auth_config.jwt_issuer.as_str()]);
+        validation.set_audience(&[state.auth_config.jwt_audience.as_str()]);
+        validation.required_spec_claims = ["exp", "iss", "aud"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
         let claims = decode::<AccessTokenClaims>(
             token,
             &DecodingKey::from_secret(state.auth_config.jwt_secret.as_bytes()),
-            &Validation::default(),
+            &validation,
         )
         .map_err(|_| {
             AppError::Unauthorized("Token autentikasi tidak valid atau kedaluwarsa.".to_string())
@@ -179,6 +186,30 @@ impl FromRequestParts<AppState> for AuthContext {
             .sub
             .parse::<Uuid>()
             .map_err(|_| AppError::Unauthorized("Token autentikasi tidak valid.".to_string()))?;
+        let service = state.iam_service.as_ref().ok_or_else(|| {
+            AppError::Unauthorized("Sesi autentikasi tidak dapat diverifikasi.".to_string())
+        })?;
+        match service
+            .validate_session(user_id, claims.session_version)
+            .await
+        {
+            Ok(true) => {}
+            Ok(false) => {
+                return Err(AppError::Unauthorized(
+                    "Sesi telah berakhir. Silakan masuk kembali.".to_string(),
+                ));
+            }
+            Err(crate::modules::iam::application::IamError::Database(_)) => {
+                return Err(AppError::ServiceUnavailable(
+                    "Layanan autentikasi sedang tidak tersedia.".to_string(),
+                ));
+            }
+            Err(_) => {
+                return Err(AppError::Unauthorized(
+                    "Sesi autentikasi tidak dapat diverifikasi.".to_string(),
+                ));
+            }
+        }
 
         Ok(Self {
             user_id,

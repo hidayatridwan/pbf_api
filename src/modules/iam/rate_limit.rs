@@ -2,6 +2,9 @@
 //!
 //! Application-level brute-force protection before password/MFA verification
 //! (PLAN Section 10). Keys are usernames or hashed tokens, never raw secrets.
+//! It is intentionally single-process; a horizontally scaled deployment must
+//! replace it with a shared Redis-backed counter and enforce account + client
+//! IP limits at the trusted reverse proxy.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;

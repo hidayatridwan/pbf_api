@@ -30,9 +30,27 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     let db_pool = connect_pg_pool(&config).await?;
 
-    // Apply pending migrations, then seed the initial super admin from the
-    // environment when configured (Q10). Neither step logs any secret.
-    sqlx::migrate!("./migrations").run(&db_pool).await?;
+    // Apply pending migrations through the privileged migrator role. The
+    // runtime pool never owns the schema or the audit tables (Section 6.4 D).
+    match &config.migrator_database_url {
+        Some(migrator_url) => {
+            let migrator_pool = sqlx::postgres::PgPoolOptions::new()
+                .max_connections(2)
+                .connect(migrator_url)
+                .await?;
+            sqlx::migrate!("./migrations").run(&migrator_pool).await?;
+            migrator_pool.close().await;
+        }
+        None => {
+            tracing::warn!(
+                "MIGRATOR_DATABASE_URL is not set; applying migrations with the runtime role"
+            );
+            sqlx::migrate!("./migrations").run(&db_pool).await?;
+        }
+    }
+
+    // Seed the initial super admin from the environment when configured (Q10).
+    // Neither step logs any secret.
     let auth_config = AuthConfig::from_env(config.env)?;
     match seed_super_admin(
         &db_pool,

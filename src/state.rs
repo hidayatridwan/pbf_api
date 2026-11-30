@@ -12,7 +12,7 @@ use sqlx::postgres::PgPoolOptions;
 use crate::config::{AppConfig, AuthConfig};
 use crate::modules::iam::application::IamService;
 use crate::modules::iam::infrastructure::{
-    Argon2PasswordHasher, JwtTokenIssuer, SqlxIamRepository,
+    AesGcmMfaCipher, Argon2PasswordHasher, JwtTokenIssuer, SqlxIamRepository,
 };
 use crate::modules::system::application::DatabaseHealthPort;
 use crate::modules::system::infrastructure::SqlxDatabaseHealthAdapter;
@@ -43,10 +43,19 @@ impl AppState {
     pub fn with_auth_config(config: AppConfig, db_pool: PgPool, auth_config: AuthConfig) -> Self {
         let db_health = Arc::new(SqlxDatabaseHealthAdapter::new(db_pool.clone()));
         let auth_config = Arc::new(auth_config);
+        let mfa_cipher = Arc::new(
+            AesGcmMfaCipher::new(&auth_config.mfa_encryption_key)
+                .expect("validated MFA encryption key"),
+        );
         let iam_service = Arc::new(IamService::new(
             Arc::new(SqlxIamRepository::new(db_pool.clone())),
             Arc::new(Argon2PasswordHasher),
-            Arc::new(JwtTokenIssuer::new(auth_config.jwt_secret.clone())),
+            Arc::new(JwtTokenIssuer::new(
+                auth_config.jwt_secret.clone(),
+                auth_config.jwt_issuer.clone(),
+                auth_config.jwt_audience.clone(),
+            )),
+            mfa_cipher,
             auth_config.clone(),
         ));
         Self {
