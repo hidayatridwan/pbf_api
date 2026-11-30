@@ -48,6 +48,8 @@ pub struct AppConfig {
     pub database_max_connections: u32,
     pub database_min_connections: u32,
     pub database_acquire_timeout: Duration,
+    /// Whether OpenAPI JSON and Swagger UI are exposed. Always false in production (Section 9.1).
+    pub openapi_enabled: bool,
 }
 
 impl AppConfig {
@@ -94,6 +96,11 @@ impl AppConfig {
             });
         }
 
+        // OpenAPI/Swagger UI are non-production only (Sections 6.4 D and 9.1):
+        // an explicit OPENAPI_ENABLED=true can never re-enable them in production.
+        let openapi_requested = parse_optional_bool("OPENAPI_ENABLED", true)?;
+        let openapi_enabled = openapi_requested && !app_env.is_production();
+
         Ok(Self {
             env: app_env,
             host,
@@ -102,6 +109,7 @@ impl AppConfig {
             database_max_connections,
             database_min_connections,
             database_acquire_timeout: Duration::from_secs(acquire_timeout_secs),
+            openapi_enabled,
         })
     }
 
@@ -113,6 +121,20 @@ impl AppConfig {
                 key: "APP_HOST/APP_PORT",
                 reason: format!("invalid socket address: {err}"),
             })
+    }
+}
+
+fn parse_optional_bool(key: &'static str, default: bool) -> Result<bool, ConfigError> {
+    match env::var(key) {
+        Ok(val) => match val.trim().to_ascii_lowercase().as_str() {
+            "true" | "1" => Ok(true),
+            "false" | "0" => Ok(false),
+            other => Err(ConfigError::InvalidVar {
+                key,
+                reason: format!("unsupported boolean '{other}', expected true|false"),
+            }),
+        },
+        Err(_) => Ok(default),
     }
 }
 

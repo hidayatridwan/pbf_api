@@ -1,6 +1,6 @@
 # PLAN — Sistem ERP Pedagang Besar Farmasi (PBF) Distributor
 
-> Backend/API saja. Stack: Rust + PostgreSQL. Status: **Baseline Revisi Final (Pasca-Review Putaran 2) — Seluruh temuan P0-1..P0-6 dan P1 telah ditutup. S0.1 berstatus GO; S0.2 dst mengikuti gerbang Bagian 15.4.**
+> Backend/API saja. Stack: Rust + PostgreSQL. Status: **Baseline Revisi Final (Pasca-Review Putaran 2) — Seluruh temuan P0-1..P0-6 dan P1 telah ditutup. S0.1–S0.2 selesai; S0.3 berstatus GO; S0.4 dst mengikuti gerbang Bagian 15.4.**
 > Dokumen ini adalah sumber kebenaran perencanaan. Implementasi mengikuti urutan slice di dokumen ini.
 > Prinsip pembuktian: sistem tidak hanya mencatat transaksi; setiap transaksi harus dapat dibuktikan dilakukan oleh pihak berwenang, berdasarkan dokumen yang benar, terhadap produk dan batch yang memang boleh didistribusikan.
 
@@ -864,7 +864,7 @@ Gunakan daftar ini sebagai checklist pengerjaan. Centang hanya bila Definition o
 ### Fase 0 — Fondasi
 
 - [x] S0.1 Bootstrap proyek, struktur modul (termasuk `quality`), Docker Compose, health check (`GET /health` & `GET /api/v1/health`)
-- [ ] S0.2 Kerangka API, kontrak layering Hexagonal/Clean, format error, OpenAPI/Swagger non-prod
+- [x] S0.2 Kerangka API, kontrak layering Hexagonal/Clean, format error, OpenAPI/Swagger non-prod
 - [ ] S0.3 IAM & Security: user/role/permission/scope, Argon2id, JWT + refresh token hash/rotation/reuse detection, MFA peran risiko tinggi, matriks maker-checker, `idempotency_records`, `audit_logs` berantai hash (`prev_hash`, `entry_hash`) + `audit_checkpoints` & pemisahan role DB, seed super admin
 - [ ] S0.4 Master organisasi, `business_activities`, izin fasilitas (`facility_licenses`), sertifikat CDOB (`cdob_certificates`), penugasan APJ (`apj_assignments`), gudang, lokasi penyimpanan, penomoran dokumen aman-konkurensi
 
@@ -1038,9 +1038,9 @@ Seluruh temuan review Putaran 1 dan Putaran 2 (6 P0 + 8 P1) telah diselesaikan d
 
 | Aktivitas / Slice | Status Kesiapan | Syarat / Gerbang |
 |---|---|---|
-| **S0.1 Bootstrap proyek** | 🟢 **GO (Dikerjakan sekarang)** | Inisialisasi Cargo, konfigurasi, struktur folder Bagian 6.2, PostgreSQL Docker Compose, SQLx pool, `.env.example`, dan health check. Biarkan tidak ter-commit di `main` untuk review (Q10 & Bagian 11.5) |
-| **S0.2 Kerangka API** | 🟡 **HOLD** — Tunggu S0.1 direview | Wajib menerapkan struktur port/adapter Bagian 6.4 A (domain tanpa dependensi SQLx/Axum) dan pembatasan Swagger di production |
-| **S0.3 IAM & Security** | 🟡 **HOLD** — Tunggu S0.2 direview | Wajib menyertakan refresh token hash/rotation/reuse detection, MFA peran risiko tinggi, `approval_matrices`, `idempotency_records`, dan `audit_logs` berantai hash (`prev_hash`, `entry_hash`) tanpa privilege `UPDATE`/`DELETE` |
+| **S0.1 Bootstrap proyek** | ✅ **Selesai** | Inisialisasi Cargo, konfigurasi, struktur folder Bagian 6.2, PostgreSQL Docker Compose, SQLx pool, `.env.example`, dan health check |
+| **S0.2 Kerangka API** | ✅ **Selesai (direview)** | Router Axum, kontrak port/adapter Bagian 6.4 A (domain tanpa dependensi SQLx/Axum), middleware request-id/logging/error handler, format response & error Bagian 9.1, OpenAPI + Swagger UI non-prod |
+| **S0.3 IAM & Security** | 🟢 **GO (Dikerjakan sekarang)** | Wajib menyertakan refresh token hash/rotation/reuse detection, MFA peran risiko tinggi, `approval_matrices`, `idempotency_records`, dan `audit_logs` berantai hash (`prev_hash`, `entry_hash`) tanpa privilege `UPDATE`/`DELETE` |
 | **S0.4 & Fase 1 (S1.1–S1.3)** | 🟡 **HOLD** — Tunggu S0.3 direview | Skema migrasi wajib memuat `companies`, `branches`, `business_activities`, `facility_licenses`, `cdob_certificates`, `apj_assignments`, `product_regulatory_profiles`, base UOM + presisi, `supplier_licenses`, dan `customer_licenses` |
 | **Fase 2–4 (S2.0–S4.4)** | 🟡 **HOLD** — Tunggu Fase 1 direview | Wajib mengikuti urutan bebas-siklus `S2.0 → S2.0b (QMS Core) → S2.2 → S3.1 (Opening Inventory) → S3.4 (Cold-Chain Lokasi×Waktu) → S4.0 (SP ber-kuota & Minimal AR) → S4.1 → S4.2 (Revalidasi Dispatch) → S4.3` |
 | **Fase 5 (S5.0–S5.2)** | 🟡 **HOLD** — Tunggu Fase 4 & verifikasi regulasi primer | Membangun QMS Extended (`S5.0`), buku stok khusus (`S5.1`), dan memverifikasi teks primer PerBPOM 20/2025 + PerBPOM 16/2026 & template e-Report PBF/SIPNAP terbaru sebelum `S5.2` |

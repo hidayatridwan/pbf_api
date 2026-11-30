@@ -3,23 +3,42 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde::Serialize;
 use thiserror::Error;
+use utoipa::ToSchema;
 
 /// Field-level or rule-level error detail returned in API error payloads.
-#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, PartialEq, Eq, ToSchema)]
 pub struct ErrorDetail {
+    /// Name of the offending field, when the issue is field-specific.
+    #[schema(nullable = true)]
     pub field: Option<String>,
     pub issue: String,
 }
 
+impl ErrorDetail {
+    pub fn new(field: Option<String>, issue: impl Into<String>) -> Self {
+        Self {
+            field,
+            issue: issue.into(),
+        }
+    }
+}
+
 /// Standardized error envelope defined in Section 9.1 of PLAN.md.
-#[derive(Debug, Clone, Serialize)]
+///
+/// Every non-2xx API response uses exactly this shape:
+/// `{ "error": { "code": "...", "message": "...", "details": [...] } }`.
+/// The `code` is a stable English machine-readable identifier; the
+/// `message` is user-facing and may be in Indonesian (Section 6.5).
+#[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct ErrorEnvelope {
     pub error: ErrorBody,
 }
 
 /// Inner body of the standardized API error envelope.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, ToSchema)]
 pub struct ErrorBody {
+    /// Stable error code: `VALIDATION_ERROR`, `UNAUTHORIZED`, `FORBIDDEN`,
+    /// `NOT_FOUND`, `CONFLICT`, `SERVICE_UNAVAILABLE`, or `INTERNAL_ERROR`.
     pub code: &'static str,
     pub message: String,
     pub details: Vec<ErrorDetail>,
@@ -57,6 +76,24 @@ pub enum AppError {
 }
 
 impl AppError {
+    /// Builds a `400 VALIDATION_ERROR` with field-level details.
+    pub fn validation(message: impl Into<String>, details: Vec<ErrorDetail>) -> Self {
+        Self::Validation {
+            message: message.into(),
+            details,
+        }
+    }
+
+    /// Builds a `404 NOT_FOUND` error.
+    pub fn not_found(message: impl Into<String>) -> Self {
+        Self::NotFound(message.into())
+    }
+
+    /// Builds a `409 CONFLICT` error.
+    pub fn conflict(message: impl Into<String>) -> Self {
+        Self::Conflict(message.into())
+    }
+
     /// Returns the HTTP status code and stable machine-readable error code.
     pub fn status_and_code(&self) -> (StatusCode, &'static str) {
         match self {
@@ -109,5 +146,42 @@ impl IntoResponse for AppError {
         };
 
         (status, Json(payload)).into_response()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_status_and_code_mapping_is_stable() {
+        assert_eq!(
+            AppError::validation("invalid", Vec::new()).status_and_code(),
+            (StatusCode::BAD_REQUEST, "VALIDATION_ERROR")
+        );
+        assert_eq!(
+            AppError::Unauthorized("x".to_string()).status_and_code(),
+            (StatusCode::UNAUTHORIZED, "UNAUTHORIZED")
+        );
+        assert_eq!(
+            AppError::Forbidden("x".to_string()).status_and_code(),
+            (StatusCode::FORBIDDEN, "FORBIDDEN")
+        );
+        assert_eq!(
+            AppError::not_found("x").status_and_code(),
+            (StatusCode::NOT_FOUND, "NOT_FOUND")
+        );
+        assert_eq!(
+            AppError::conflict("x").status_and_code(),
+            (StatusCode::CONFLICT, "CONFLICT")
+        );
+        assert_eq!(
+            AppError::ServiceUnavailable("x".to_string()).status_and_code(),
+            (StatusCode::SERVICE_UNAVAILABLE, "SERVICE_UNAVAILABLE")
+        );
+        assert_eq!(
+            AppError::Internal("x".to_string()).status_and_code(),
+            (StatusCode::INTERNAL_SERVER_ERROR, "INTERNAL_ERROR")
+        );
     }
 }

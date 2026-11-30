@@ -1,49 +1,19 @@
-use std::future::Future;
-use std::pin::Pin;
+//! Composition root: shared application state injected into Axum handlers.
+//!
+//! This is the one place allowed to wire a concrete infrastructure adapter
+//! to an application-layer port (Section 6.4 A). Handlers and use cases
+//! only ever see the port trait.
+
 use std::sync::Arc;
 
 use sqlx::PgPool;
 use sqlx::postgres::PgPoolOptions;
 
 use crate::config::AppConfig;
-use crate::error::AppError;
+use crate::modules::system::application::DatabaseHealthPort;
+use crate::modules::system::infrastructure::SqlxDatabaseHealthAdapter;
 
-/// Boxed future alias for async trait methods on dynamic ports.
-pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
-
-/// Inbound/outbound port for checking database connectivity without coupling handlers to SQLx.
-pub trait DatabaseHealthPort: Send + Sync {
-    fn check_database(&self) -> BoxFuture<'_, Result<(), AppError>>;
-}
-
-/// SQLx PostgreSQL adapter implementing `DatabaseHealthPort`.
-#[derive(Clone)]
-pub struct SqlxDatabaseHealthAdapter {
-    pool: PgPool,
-}
-
-impl SqlxDatabaseHealthAdapter {
-    pub fn new(pool: PgPool) -> Self {
-        Self { pool }
-    }
-}
-
-impl DatabaseHealthPort for SqlxDatabaseHealthAdapter {
-    fn check_database(&self) -> BoxFuture<'_, Result<(), AppError>> {
-        Box::pin(async move {
-            sqlx::query_scalar::<_, i32>("SELECT 1")
-                .fetch_one(&self.pool)
-                .await
-                .map(|_| ())
-                .map_err(|err| {
-                    tracing::warn!(error = %err, "Database health check probe failed");
-                    AppError::ServiceUnavailable(
-                        "Koneksi basis data sedang tidak tersedia.".to_string(),
-                    )
-                })
-        })
-    }
-}
+pub use crate::modules::system::application::BoxFuture;
 
 /// Shared application state injected into Axum handlers.
 #[derive(Clone)]
